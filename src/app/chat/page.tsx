@@ -188,6 +188,8 @@ export default function ChatPage() {
   const [toolCallsByMessage, setToolCallsByMessage] = useState<Record<string, ToolRecord[]>>({});
   const [sheetOpen, setSheetOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const messageListRef = useRef<HTMLDivElement>(null);
+  const followMessages = useRef(true);
   const currentTurnTools = useRef<ToolRecord[]>([]);
   const shouldStartTracking = useRef(false);
 
@@ -318,11 +320,18 @@ export default function ChatPage() {
     window.history.replaceState({}, "", "/chat");
   }
 
-  if (!profile) return <main className="chat-loading">Getting your table ready...</main>;
-
   const errorText = error?.message || "";
-  const is429 = errorText.toLowerCase().includes("429") || errorText.toLowerCase().includes("rate");
+  const isRateLimited = /429|rate.?limit|quota|resource_exhausted/i.test(errorText);
   const isUnavailable = errorText.includes("LLM_UNAVAILABLE") || errorText.toLowerCase().includes("unavailable");
+
+  useEffect(() => {
+    const messageList = messageListRef.current;
+    if (messageList && followMessages.current) {
+      messageList.scrollTop = messageList.scrollHeight;
+    }
+  }, [messages, status]);
+
+  if (!profile) return <main className="chat-loading">Getting your table ready...</main>;
 
   return (
     <main className="chat-shell">
@@ -338,7 +347,16 @@ export default function ChatPage() {
 
       <section className="chat-layout">
         <div className="conversation">
-          <div className="message-list" aria-live="polite">
+          <div
+            ref={messageListRef}
+            className="message-list"
+            aria-live="polite"
+            onScroll={(event) => {
+              const element = event.currentTarget;
+              followMessages.current =
+                element.scrollHeight - element.scrollTop - element.clientHeight < 120;
+            }}
+          >
             {messages.length === 0 ? (
               <div className="empty-state">
                 <span className="eyebrow">What are you craving?</span>
@@ -359,9 +377,17 @@ export default function ChatPage() {
           </div>
 
           {error && (
-            <div className={`chat-error ${is429 ? "rate" : ""}`} role="alert">
-              {isUnavailable ? "LLM unavailable right now." : is429 ? "You're sending requests a little quickly." : "Genie hit a snag."}
-              <button onClick={() => { clearError(); void send(messages.filter(m => m.role === "user").at(-1) ? textFromMessage(messages.filter(m => m.role === "user").at(-1)!) : "Try again"); }}>Retry</button>
+            <div className={`chat-error ${isRateLimited ? "rate" : ""}`} role="alert">
+              {isRateLimited ? "Genie is at its provider request limit. Please wait about a minute, then retry." : isUnavailable ? "LLM unavailable right now." : "Genie hit a snag."}
+              <button onClick={() => {
+                clearError();
+                const lastUser = [...messages].reverse().find(message => message.role === "user");
+                if (!lastUser) return;
+                const retryText = textFromMessage(lastUser);
+                const lastAssistantIndex = messages.findLastIndex(message => message.role === "assistant");
+                setMessages(messages.slice(0, lastAssistantIndex >= 0 ? lastAssistantIndex + 1 : 0));
+                if (retryText) void send(retryText);
+              }}>Retry</button>
             </div>
           )}
 

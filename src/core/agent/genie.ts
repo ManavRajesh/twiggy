@@ -41,6 +41,7 @@ import {
 import { buildGenieSystemPrompt } from "./prompt";
 import {
   createLanguageModel,
+  isRateLimitError,
   isQuotaOrServerError,
   resolveFallbackLlmConfig,
   resolveLlmConfig,
@@ -49,12 +50,25 @@ import { checkUserRateLimit, type RateLimitConfig } from "./rate-limit";
 
 export const GENIE_MAX_STEPS = 6;
 
+const CART_ACTION_TOOLS = new Set([
+  "add_to_cart",
+  "update_cart_item",
+  "clear_cart",
+  "preview_order",
+  "cancel_order",
+]);
+
+function hasExplicitCartIntent(message: string): boolean {
+  return /\b(?:add|put|include|remove|delete|clear|empty|update|change|increase|decrease|swap|replace|preview|order|buy|purchase|checkout|cancel)\b|\bget me\b|\bi(?:'ll| will) take\b|\bmake it (?:\d+|one|two|three|four)\b/i.test(
+    message,
+  );
+}
+
 export const chatRequestSchema = z
   .object({
     conversationId: z.string().trim().min(1).optional(),
     message: z.string().trim().min(1).max(2000),
-  })
-  .strict();
+  });
 
 export type ChatRequestInput = z.infer<typeof chatRequestSchema>;
 
@@ -136,10 +150,27 @@ function buildDeterministicFallbackReply(
         !tc.is_error,
     );
   if (lastSearch) {
-    if (lastSearch.output_summary.includes("Found 0 restaurant(s)")) {
-      return `I couldn't find matching options. ${lastSearch.output_summary}`;
+      const searchResult = lastSearch.output_summary.match(
+        /^Found (\d+) restaurant\(s\) in ([^.]+?)(?: \(showing \d+; hidden_for_safety: [^)]+\))?\.\s*(.*)$/s,
+      );
+      if (searchResult) {
+        const countText = searchResult[1] ?? "0";
+        const city = searchResult[2] ?? "your city";
+        const rawRows = searchResult[3] ?? "";
+        const count = Number(countText);
+        if (count === 0) {
+          return `I couldn't find matching options in ${city}. Try another cuisine or relax a filter.`;
+        }
+        const rows = rawRows
+          .split(" | ")
+          .map((row) => row.replace(/^R\d+\s/, "").replace(/\[D\d+\]\s/g, ""))
+          .join("; ");
+        return `I found ${count === 1 ? "one option" : `${count} options`} in ${city}: ${rows}. Would you like me to add ${count === 1 ? "it" : "one"} to your cart?`;
     }
-    return lastSearch.output_summary;
+      return lastSearch.output_summary.replace(
+        /\s*\(hidden_for_safety: [^)]+\)/g,
+        "",
+      );
   }
 
   const lastCart = [...toolCalls]
@@ -206,9 +237,13 @@ export function buildGenieTools(params: {
 
   let previewedInThisTurn = false;
   const toolSet: ToolSet = {};
+  const allowCartActions = hasExplicitCartIntent(currentUserMessage);
 
   for (const def of TWIGGY_TOOLS) {
     const typedDef = def as unknown as TwiggyToolDefinition;
+    if (CART_ACTION_TOOLS.has(typedDef.name) && !allowCartActions) {
+      continue;
+    }
 
     toolSet[typedDef.name] = tool({
       description: typedDef.description,
@@ -487,7 +522,7 @@ export async function runGenieTurn(
 
   const system = buildGenieSystemPrompt(profile);
   const modelMessages = buildModelMessages([
-    ...priorHistory.messages,
+    ...priorHistory.messages.slice(-8),
     { role: "user", content: message },
   ]);
   const recordedToolCalls: PersistedToolCall[] = [];
@@ -539,18 +574,26 @@ export async function runGenieTurn(
         } = {};
 
         const attemptStream = async (modelToUse: LanguageModel) => {
+          let streamError: unknown;
           const result = streamText({
             model: modelToUse,
             system,
             messages: modelMessages,
             tools,
             stopWhen: stepCountIs(GENIE_MAX_STEPS),
+            maxRetries: 0,
+            onError: ({ error }) => {
+              streamError = error;
+            },
           });
           writer.merge(result.toUIMessageStream());
           const [text, usage] = await Promise.all([
             result.text,
             Promise.resolve(result.totalUsage).catch(() => undefined),
           ]);
+          if (streamError !== undefined) {
+            throw streamError;
+          }
           return { text: text ?? "", usage: usage ?? {} };
         };
 
@@ -581,6 +624,7 @@ export async function runGenieTurn(
               "[genie] Stream ended with error after tool calls:",
               streamErr instanceof Error ? streamErr.message : "Unknown error",
             );
+            assistantText = buildDeterministicFallbackReply(recordedToolCalls);
           }
         }
 
@@ -609,6 +653,7 @@ export async function runGenieTurn(
               ],
               tools,
               toolChoice: "none",
+              maxRetries: 0,
             });
             recovered = (extra.text ?? "").trim();
             inputTokens += extra.totalUsage?.inputTokens ?? 0;
@@ -678,7 +723,11 @@ export async function runGenieTurn(
         "[genie] Stream error:",
         err instanceof Error ? err.message : "Unknown error",
       );
-      return err instanceof AppError ? err.message : "Chat request failed.";
+      if (isRateLimitError(err)) {
+        return "LLM_RATE_LIMITED: Providers are temporarily at their request limit. Please wait about a minute and try again.";
+      }
+      if (err instanceof AppError) return `LLM_UNAVAILABLE: ${err.message}`;
+      return "LLM_UNAVAILABLE: Chat request failed.";
     },
   });
 

@@ -13,7 +13,7 @@ import {
 } from "../../../tests/helpers/pglite-db";
 import { classifyAffirmative } from "./affirmative";
 import { getConversationHistory } from "./conversations";
-import { runGenieTurn } from "./genie";
+import { buildGenieTools, chatRequestSchema, runGenieTurn } from "./genie";
 import { createRetryingFetch } from "./provider";
 import { checkUserRateLimit, resetRateLimitsForTest } from "./rate-limit";
 
@@ -104,6 +104,50 @@ async function drainTurn(turn: Awaited<ReturnType<typeof runGenieTurn>>) {
 }
 
 describe("Genie agent backend and code-enforced order gate", () => {
+  it("accepts AI SDK chat transport fields and keeps only the app request data", () => {
+    expect(
+      chatRequestSchema.parse({
+        conversationId: "conversation_123",
+        message: "Something spicy under ₹300",
+        id: "chat_123",
+        messages: [{ id: "message_123", role: "user", parts: [] }],
+        trigger: "submit",
+        messageId: "message_123",
+      }),
+    ).toEqual({
+      conversationId: "conversation_123",
+      message: "Something spicy under ₹300",
+    });
+  });
+
+  it("keeps recommendation turns read-only and exposes cart actions on request", () => {
+    const buildTools = (currentUserMessage: string) =>
+      buildGenieTools({
+        db: ctx.db,
+        userId: "recommendation-user",
+        conversationId: "recommendation-conversation",
+        gateState: {
+          pendingConfirmationId: null,
+          pendingRequiresExtra: false,
+          pendingExtraPrompted: false,
+          pendingSetAt: null,
+        },
+        currentUserMessage,
+        currentTurnStartedAt: new Date(),
+        previousAssistantMessage: null,
+        recordedToolCalls: [],
+        now: () => new Date(),
+      });
+
+    const recommendationTools = buildTools("Something spicy under ₹300");
+    expect(recommendationTools).toHaveProperty("search_restaurants");
+    expect(recommendationTools).not.toHaveProperty("add_to_cart");
+    expect(recommendationTools).not.toHaveProperty("preview_order");
+
+    const cartActionTools = buildTools("Add that dosa to my cart");
+    expect(cartActionTools).toHaveProperty("add_to_cart");
+    expect(cartActionTools).toHaveProperty("preview_order");
+  });
   beforeAll(async () => {
     ctx = await createTestDb();
     await seedCatalog(ctx.db);
@@ -131,18 +175,31 @@ describe("Genie agent backend and code-enforced order gate", () => {
     expect(classifyAffirmative("don't order it").isAffirmative).toBe(false);
     expect(classifyAffirmative("swap it for something less spicy").isAffirmative).toBe(false);
 
-    // Retrying fetch retries 429 and 503 then succeeds
+    // A provider 429 should reach the failover handler without retries.
     let attempts = 0;
-    const fakeFetch = (async () => {
+    const rateLimitedFetch = (async () => {
       attempts += 1;
-      if (attempts === 1) return new Response("rate limited", { status: 429 });
-      if (attempts === 2) return new Response("unavailable", { status: 503 });
+      return new Response("rate limited", { status: 429 });
+    }) as typeof fetch;
+    const rateLimitedResponse = await createRetryingFetch(
+      rateLimitedFetch,
+      3,
+      1,
+    )("https://example.com");
+    expect(rateLimitedResponse.status).toBe(429);
+    expect(attempts).toBe(1);
+
+    // Transient server failures are still retried.
+    attempts = 0;
+    const transientFailureFetch = (async () => {
+      attempts += 1;
+      if (attempts === 1) return new Response("unavailable", { status: 503 });
       return new Response("ok", { status: 200 });
     }) as typeof fetch;
-    const retrying = createRetryingFetch(fakeFetch, 3, 1);
+    const retrying = createRetryingFetch(transientFailureFetch, 3, 1);
     const res = await retrying("https://example.com");
     expect(res.status).toBe(200);
-    expect(attempts).toBe(3);
+    expect(attempts).toBe(2);
 
     // Per-user rate limit
     for (let i = 0; i < 2; i++) {
@@ -273,7 +330,7 @@ describe("Genie agent backend and code-enforced order gate", () => {
     const turn = await runGenieTurn({
       db: ctx.db,
       userId: user.user.id,
-      message: "yes",
+      message: "order dosa",
       model: dynamicModel,
       enableFastPath: false,
     });
@@ -778,8 +835,10 @@ describe("Genie agent backend and code-enforced order gate", () => {
       });
       const d2 = await drainTurn(t2);
       expect(d2.result.assistantText.length).toBeGreaterThan(0);
-      expect(d2.result.assistantText).toContain("Found 0 restaurant(s)");
-      expect(d2.result.assistantText).toContain("available_cuisines_in_city");
+      expect(d2.result.assistantText).toContain(
+        "I couldn't find matching options in",
+      );
+      expect(d2.result.assistantText).not.toContain("hidden_for_safety");
     } finally {
       errSpy.mockRestore();
     }
@@ -826,7 +885,7 @@ describe("Genie agent backend and code-enforced order gate", () => {
         message: "something nice",
         model: primaryQuotaModel,
         providerName: "google",
-        modelId: "gemini-3.5-flash-lite",
+        modelId: "gemini-3.8-flash",
         fallbackModel: fallbackOkModel,
         fallbackProviderName: "groq",
         fallbackModelId: "llama-3.3-70b-versatile",
@@ -834,6 +893,53 @@ describe("Genie agent backend and code-enforced order gate", () => {
       const done = await drainTurn(turn);
       expect(done.result.provider).toBe("groq");
       expect(done.result.model).toBe("llama-3.3-70b-versatile");
+      expect(done.result.fallbackUsed).toBe(true);
+      expect(done.result.assistantText).toContain("South Indian");
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("fails over when the primary provider rejects an unknown model", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "missing-model-fallback@example.com",
+      password: "password-12345",
+      name: "Missing Model Fallback User",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+
+    const primaryModel = new MockLanguageModelV4({
+      doStream: async () => {
+        throw new Error(
+          "404 model_not_found: models/gemini-unknown is not found",
+        );
+      },
+    });
+    const fallbackModel = createScriptedModel([
+      {
+        type: "text",
+        text: "What would you like in Bengaluru: South Indian, North Indian, or Chinese?",
+      },
+    ]);
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const turn = await runGenieTurn({
+        db: ctx.db,
+        userId: user.user.id,
+        message: "something nice",
+        model: primaryModel,
+        providerName: "google",
+        modelId: "gemini-unknown",
+        fallbackModel,
+        fallbackProviderName: "groq",
+        fallbackModelId: "openai/gpt-oss-20b",
+      });
+      const done = await drainTurn(turn);
+      expect(done.result.provider).toBe("groq");
+      expect(done.result.model).toBe("openai/gpt-oss-20b");
       expect(done.result.fallbackUsed).toBe(true);
       expect(done.result.assistantText).toContain("South Indian");
     } finally {

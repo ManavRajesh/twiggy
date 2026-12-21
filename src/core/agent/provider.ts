@@ -12,11 +12,11 @@ export interface ResolvedLlmConfig {
 }
 
 const DEFAULT_MODELS: Record<LlmProviderName, string> = {
-  google: "gemini-2.5-flash",
-  groq: "llama-3.3-70b-versatile",
+  google: "gemini-3.8-flash",
+  groq: "openai/gpt-oss-20b",
 };
 
-const RETRY_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+const RETRY_STATUS_CODES = new Set([500, 502, 503, 504]);
 const MAX_RETRIES = 3;
 const BASE_DELAY_MS = 400;
 
@@ -37,16 +37,31 @@ export function isDailyQuotaError(error: unknown): boolean {
   );
 }
 
-export function isQuotaOrServerError(error: unknown): boolean {
+export function isRateLimitError(error: unknown): boolean {
   const msg = (
     error instanceof Error ? error.message : String(error)
   ).toLowerCase();
   return (
-    isDailyQuotaError(error) ||
     msg.includes("429") ||
     msg.includes("resource_exhausted") ||
     msg.includes("quota") ||
     msg.includes("rate limit") ||
+    msg.includes("rate_limit")
+  );
+}
+
+export function isQuotaOrServerError(error: unknown): boolean {
+  const msg = (
+    error instanceof Error ? error.message : String(error)
+  ).toLowerCase();
+  const modelNotFound =
+    msg.includes("model_not_found") ||
+    (msg.includes("model") &&
+      (msg.includes("not found") || msg.includes("does not exist")));
+  return (
+    modelNotFound ||
+    isDailyQuotaError(error) ||
+    isRateLimitError(error) ||
     msg.includes("no output generated") ||
     msg.includes("500") ||
     msg.includes("502") ||
@@ -67,16 +82,6 @@ export function createRetryingFetch(
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
         const response = await baseFetch(input, init);
-        if (response.status === 429) {
-          // Daily-cap errors must fail over immediately without waiting for retry-after.
-          const peekText = await response
-            .clone()
-            .text()
-            .catch(() => "");
-          if (isDailyQuotaError(peekText)) {
-            return response;
-          }
-        }
         if (RETRY_STATUS_CODES.has(response.status) && attempt < maxRetries) {
           const retryAfterHeader = response.headers.get("retry-after");
           const retryAfterMs = retryAfterHeader

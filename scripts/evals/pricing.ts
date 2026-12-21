@@ -19,14 +19,19 @@ export const MODEL_PRICING_USD_PER_1M: Record<string, ModelPricing> = {
     outputPerMillionUsd: 0.4,
     note: "Google AI Studio list price estimate (free tier actual cost: $0.00)",
   },
-  "gemini-3.5-flash-lite": {
-    inputPerMillionUsd: 0.1,
-    outputPerMillionUsd: 0.4,
-    note: "Estimated using flash-lite list tier (free tier actual cost: $0.00)",
+  "gemini-3.8-flash": {
+    inputPerMillionUsd: 0.75,
+    outputPerMillionUsd: 3.75,
+    note: "Google AI Studio list price estimate (free tier actual cost: $0.00)",
   },
   "llama-3.3-70b-versatile": {
     inputPerMillionUsd: 0.59,
     outputPerMillionUsd: 0.79,
+    note: "Groq list price estimate (free tier actual cost: $0.00)",
+  },
+  "openai/gpt-oss-20b": {
+    inputPerMillionUsd: 0.17,
+    outputPerMillionUsd: 0.36,
     note: "Groq list price estimate (free tier actual cost: $0.00)",
   },
 };

@@ -53,6 +53,15 @@ export async function POST(request: Request) {
       },
     });
   } catch (error) {
+    if (error instanceof AppError && error.code === "LLM_CONFIG_ERROR") {
+      return handleRouteError(
+        new AppError(
+          503,
+          "LLM_UNAVAILABLE",
+          "LLM unavailable right now.",
+        ),
+      );
+    }
     return handleRouteError(error);
   }
 }

@@ -32,7 +32,7 @@ Copy `.env.example` to `.env`:
 
 - `DATABASE_URL` — Neon Postgres connection string (CLI falls back to in-memory seeded PGlite if unset)
 - `LLM_PROVIDER` — `google` or `groq`
-- `LLM_MODEL` — optional override (defaults: `gemini-2.5-flash` / `llama-3.3-70b-versatile`)
+- `LLM_MODEL` — optional override (defaults: `gemini-3.8-flash` / `openai/gpt-oss-20b`)
 - `GEMINI_API_KEY` or `GROQ_API_KEY` — API key for the chosen provider
 - `ORDER_SPEED` — optional order lifecycle speed multiplier (default `1`)
 
