@@ -1,0 +1,55 @@
+export interface ModelPricing {
+  inputPerMillionUsd: number;
+  outputPerMillionUsd: number;
+  note: string;
+}
+
+/**
+ * Published list-price estimates (USD per 1M tokens).
+ * Actual billed cost is $0.00 when running on a free tier.
+ */
+export const MODEL_PRICING_USD_PER_1M: Record<string, ModelPricing> = {
+  "gemini-2.5-flash": {
+    inputPerMillionUsd: 0.3,
+    outputPerMillionUsd: 2.5,
+    note: "Google AI Studio list price estimate (free tier actual cost: $0.00)",
+  },
+  "gemini-2.5-flash-lite": {
+    inputPerMillionUsd: 0.1,
+    outputPerMillionUsd: 0.4,
+    note: "Google AI Studio list price estimate (free tier actual cost: $0.00)",
+  },
+  "gemini-3.5-flash-lite": {
+    inputPerMillionUsd: 0.1,
+    outputPerMillionUsd: 0.4,
+    note: "Estimated using flash-lite list tier (free tier actual cost: $0.00)",
+  },
+  "llama-3.3-70b-versatile": {
+    inputPerMillionUsd: 0.59,
+    outputPerMillionUsd: 0.79,
+    note: "Groq list price estimate (free tier actual cost: $0.00)",
+  },
+};
+
+export function estimateCostUsd(
+  modelId: string,
+  inputTokens: number,
+  outputTokens: number,
+): { estimatedUsd: number; pricingNote: string; matchedModel: boolean } {
+  const pricing = MODEL_PRICING_USD_PER_1M[modelId];
+  if (!pricing) {
+    return {
+      estimatedUsd: 0,
+      pricingNote: `No list price configured for "${modelId}" (free tier actual cost: $0.00)`,
+      matchedModel: false,
+    };
+  }
+  const estimatedUsd =
+    (inputTokens / 1_000_000) * pricing.inputPerMillionUsd +
+    (outputTokens / 1_000_000) * pricing.outputPerMillionUsd;
+  return {
+    estimatedUsd: Number(estimatedUsd.toFixed(6)),
+    pricingNote: pricing.note,
+    matchedModel: true,
+  };
+}

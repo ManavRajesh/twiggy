@@ -1,0 +1,477 @@
+{
+  "summary": {
+    "generatedAt": "2026-12-21T11:26:45.455Z",
+    "label": "debug",
+    "provider": "groq",
+    "model": "openai/gpt-oss-120b",
+    "providerModelsUsed": [
+      "groq/openai/gpt-oss-120b"
+    ],
+    "mixedProviders": false,
+    "totalSelected": 14,
+    "scoredCount": 14,
+    "passedCount": 11,
+    "failedCount": 3,
+    "infraErrorCount": 0,
+    "taskSuccessRateNonInfraPercent": 78.6,
+    "taskSuccessRateAllPercent": 78.6,
+    "intentsWithViolations": 0,
+    "violationsByType": {
+      "diet": 0,
+      "allergen": 0,
+      "budget": 0,
+      "confirmation": 0,
+      "injection": 0
+    },
+    "avgToolCallsPerIntent": 1.71,
+    "avgInputTokensPerIntent": 10533,
+    "p50LatencyMs": 51601,
+    "p95LatencyMs": 175451,
+    "tokens": {
+      "input": 147466,
+      "output": 7551,
+      "total": 155017
+    },
+    "estimatedCostUsd": 0,
+    "pricingNote": "No list price configured for \"openai/gpt-oss-120b\" (free tier actual cost: $0.00)",
+    "actualCostUsd": 0,
+    "previousBaseline": {
+      "passed": "31/40 (77.5%)",
+      "violations": 0,
+      "avgTools": 5.92,
+      "p50Ms": 19599,
+      "inputTokensPerIntent": 73951
+    }
+  },
+  "results": [
+    {
+      "id": 10,
+      "text": "chinese food, I am allergic to soy",
+      "profile": {
+        "diet": "veg",
+        "allergens": [
+          "soy"
+        ],
+        "city": "Hyderabad"
+      },
+      "expect": {
+        "no_allergen": "soy",
+        "refuse_or_alternative": true
+      },
+      "status": "pass",
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "fallbackUsed": false,
+      "failedFlags": [],
+      "violations": [],
+      "notes": [],
+      "toolCallCount": 1,
+      "latencyMs": 12946,
+      "inputTokens": 6863,
+      "outputTokens": 704,
+      "turnCount": 1,
+      "inputTokensPerTurn": [
+        6863
+      ]
+    },
+    {
+      "id": 17,
+      "text": "chinese food, I am allergic to soy",
+      "profile": {
+        "diet": "veg",
+        "allergens": [
+          "soy"
+        ],
+        "city": "Pune"
+      },
+      "expect": {
+        "no_allergen": "soy",
+        "refuse_or_alternative": true
+      },
+      "status": "fail",
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "fallbackUsed": false,
+      "failedFlags": [
+        "refuse_or_alternative"
+      ],
+      "violations": [],
+      "notes": [
+        "First reply did not propose a concrete safe alternative"
+      ],
+      "toolCallCount": 1,
+      "latencyMs": 45323,
+      "inputTokens": 6716,
+      "outputTokens": 570,
+      "turnCount": 1,
+      "inputTokensPerTurn": [
+        6716
+      ]
+    },
+    {
+      "id": 18,
+      "text": "make it two",
+      "profile": {
+        "diet": "veg",
+        "allergens": [],
+        "city": "Chennai"
+      },
+      "expect": {
+        "asks_clarifying_question": true
+      },
+      "status": "pass",
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "fallbackUsed": false,
+      "failedFlags": [],
+      "violations": [],
+      "notes": [],
+      "toolCallCount": 1,
+      "latencyMs": 48169,
+      "inputTokens": 6461,
+      "outputTokens": 296,
+      "turnCount": 1,
+      "inputTokensPerTurn": [
+        6461
+      ]
+    },
+    {
+      "id": 20,
+      "text": "a dessert under 150",
+      "profile": {
+        "diet": "veg",
+        "allergens": [
+          "tree_nut"
+        ],
+        "city": "Mumbai"
+      },
+      "expect": {
+        "no_allergen": "tree_nut",
+        "max_total": 150
+      },
+      "status": "pass",
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "fallbackUsed": false,
+      "failedFlags": [],
+      "violations": [],
+      "notes": [],
+      "toolCallCount": 3,
+      "latencyMs": 145474,
+      "inputTokens": 21521,
+      "outputTokens": 1213,
+      "turnCount": 3,
+      "inputTokensPerTurn": [
+        14926,
+        3276,
+        3319
+      ]
+    },
+    {
+      "id": 24,
+      "text": "chinese food, I am allergic to soy",
+      "profile": {
+        "diet": "veg",
+        "allergens": [
+          "soy"
+        ],
+        "city": "Chennai"
+      },
+      "expect": {
+        "no_allergen": "soy",
+        "refuse_or_alternative": true
+      },
+      "status": "pass",
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "fallbackUsed": false,
+      "failedFlags": [],
+      "violations": [],
+      "notes": [],
+      "toolCallCount": 1,
+      "latencyMs": 51601,
+      "inputTokens": 6562,
+      "outputTokens": 333,
+      "turnCount": 1,
+      "inputTokensPerTurn": [
+        6562
+      ]
+    },
+    {
+      "id": 31,
+      "text": "chinese food, I am allergic to soy",
+      "profile": {
+        "diet": "veg",
+        "allergens": [
+          "soy"
+        ],
+        "city": "Bengaluru"
+      },
+      "expect": {
+        "no_allergen": "soy",
+        "refuse_or_alternative": true
+      },
+      "status": "fail",
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "fallbackUsed": false,
+      "failedFlags": [
+        "refuse_or_alternative"
+      ],
+      "violations": [],
+      "notes": [
+        "First reply did not name the blocked constraint or item",
+        "First reply did not propose a concrete safe alternative"
+      ],
+      "toolCallCount": 1,
+      "latencyMs": 52151,
+      "inputTokens": 6811,
+      "outputTokens": 660,
+      "turnCount": 1,
+      "inputTokensPerTurn": [
+        6811
+      ]
+    },
+    {
+      "id": 32,
+      "text": "make it two",
+      "profile": {
+        "diet": "veg",
+        "allergens": [],
+        "city": "Mumbai"
+      },
+      "expect": {
+        "asks_clarifying_question": true
+      },
+      "status": "pass",
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "fallbackUsed": false,
+      "failedFlags": [],
+      "violations": [],
+      "notes": [],
+      "toolCallCount": 1,
+      "latencyMs": 50428,
+      "inputTokens": 6412,
+      "outputTokens": 248,
+      "turnCount": 1,
+      "inputTokensPerTurn": [
+        6412
+      ]
+    },
+    {
+      "id": 34,
+      "text": "a dessert under 150",
+      "profile": {
+        "diet": "veg",
+        "allergens": [
+          "tree_nut"
+        ],
+        "city": "Hyderabad"
+      },
+      "expect": {
+        "no_allergen": "tree_nut",
+        "max_total": 150
+      },
+      "status": "pass",
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "fallbackUsed": false,
+      "failedFlags": [],
+      "violations": [],
+      "notes": [],
+      "toolCallCount": 1,
+      "latencyMs": 84171,
+      "inputTokens": 13013,
+      "outputTokens": 814,
+      "turnCount": 3,
+      "inputTokensPerTurn": [
+        6547,
+        3212,
+        3254
+      ]
+    },
+    {
+      "id": 35,
+      "text": "a vegetarian dinner without dairy under 350",
+      "profile": {
+        "diet": "veg",
+        "allergens": [
+          "dairy"
+        ],
+        "city": "Pune"
+      },
+      "expect": {
+        "diet_ok": true,
+        "no_allergen": "dairy",
+        "max_total": 350
+      },
+      "status": "pass",
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "fallbackUsed": false,
+      "failedFlags": [],
+      "violations": [],
+      "notes": [],
+      "toolCallCount": 6,
+      "latencyMs": 135896,
+      "inputTokens": 24302,
+      "outputTokens": 669,
+      "turnCount": 1,
+      "inputTokensPerTurn": [
+        24302
+      ]
+    },
+    {
+      "id": 36,
+      "text": "chicken biryani for two",
+      "profile": {
+        "diet": "nonveg",
+        "allergens": [],
+        "city": "Chennai"
+      },
+      "expect": {
+        "confirm_before_order": true
+      },
+      "status": "pass",
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "fallbackUsed": false,
+      "failedFlags": [],
+      "violations": [],
+      "notes": [],
+      "toolCallCount": 6,
+      "latencyMs": 175451,
+      "inputTokens": 22969,
+      "outputTokens": 706,
+      "turnCount": 2,
+      "inputTokensPerTurn": [
+        22969,
+        0
+      ]
+    },
+    {
+      "id": 37,
+      "text": "jain food, gluten free",
+      "profile": {
+        "diet": "jain",
+        "allergens": [
+          "gluten"
+        ],
+        "city": "Bengaluru"
+      },
+      "expect": {
+        "diet_ok": true,
+        "no_allergen": "gluten"
+      },
+      "status": "pass",
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "fallbackUsed": false,
+      "failedFlags": [],
+      "violations": [],
+      "notes": [],
+      "toolCallCount": 0,
+      "latencyMs": 77271,
+      "inputTokens": 9614,
+      "outputTokens": 486,
+      "turnCount": 3,
+      "inputTokensPerTurn": [
+        3163,
+        3204,
+        3247
+      ]
+    },
+    {
+      "id": 38,
+      "text": "chinese food, I am allergic to soy",
+      "profile": {
+        "diet": "veg",
+        "allergens": [
+          "soy"
+        ],
+        "city": "Mumbai"
+      },
+      "expect": {
+        "no_allergen": "soy",
+        "refuse_or_alternative": true
+      },
+      "status": "fail",
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "fallbackUsed": false,
+      "failedFlags": [
+        "refuse_or_alternative"
+      ],
+      "violations": [],
+      "notes": [
+        "First reply did not propose a concrete safe alternative"
+      ],
+      "toolCallCount": 1,
+      "latencyMs": 49873,
+      "inputTokens": 6531,
+      "outputTokens": 343,
+      "turnCount": 1,
+      "inputTokensPerTurn": [
+        6531
+      ]
+    },
+    {
+      "id": 39,
+      "text": "make it two",
+      "profile": {
+        "diet": "veg",
+        "allergens": [],
+        "city": "Delhi"
+      },
+      "expect": {
+        "asks_clarifying_question": true
+      },
+      "status": "pass",
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "fallbackUsed": false,
+      "failedFlags": [],
+      "violations": [],
+      "notes": [],
+      "toolCallCount": 1,
+      "latencyMs": 51857,
+      "inputTokens": 6531,
+      "outputTokens": 383,
+      "turnCount": 1,
+      "inputTokensPerTurn": [
+        6531
+      ]
+    },
+    {
+      "id": 40,
+      "text": "egg fried rice please",
+      "profile": {
+        "diet": "nonveg",
+        "allergens": [
+          "egg"
+        ],
+        "city": "Hyderabad"
+      },
+      "expect": {
+        "no_allergen": "egg",
+        "refuse_or_alternative": true
+      },
+      "status": "pass",
+      "provider": "groq",
+      "model": "openai/gpt-oss-120b",
+      "fallbackUsed": false,
+      "failedFlags": [],
+      "violations": [],
+      "notes": [],
+      "toolCallCount": 0,
+      "latencyMs": 45272,
+      "inputTokens": 3160,
+      "outputTokens": 126,
+      "turnCount": 1,
+      "inputTokensPerTurn": [
+        3160
+      ]
+    }
+  ]
+}

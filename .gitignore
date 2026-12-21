@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Next.js
+.next/
+out/
+next-env.d.ts
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Raw downloaded dataset archive
+data-raw/
+
+# Eval transcripts (per-run debug artifacts)
+evals/transcripts/
+
+# Logs & misc
+*.log
+.DS_Store
+coverage/
+*.tsbuildinfo
