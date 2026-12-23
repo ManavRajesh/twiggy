@@ -3,6 +3,7 @@
 import { DefaultChatTransport, type UIMessage } from "ai";
 import { useChat } from "@ai-sdk/react";
 import Link from "next/link";
+import ReactMarkdown from "react-markdown";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -71,28 +72,9 @@ function countdownText(expiresAt: number, now: number) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-function ToolTrace({ calls }: { calls: ToolRecord[] }) {
-  const [open, setOpen] = useState(false);
-  if (!calls.length) return null;
-  return (
-    <details className={`tool-trace ${open ? "open" : ""}`} open={open} onToggle={event => setOpen((event.currentTarget as HTMLDetailsElement).open)}>
-      <summary><span>{calls.length} tool call{calls.length === 1 ? "" : "s"}</span><span aria-hidden="true">{open ? "−" : "+"}</span></summary>
-      <div className="tool-list">
-        {calls.map((call, index) => (
-          <div className={`tool-row ${call.is_error ? "error" : ""}`} key={`${call.name}-${index}`}>
-            <div className="tool-row-head"><strong>{call.name}</strong><span>{call.duration_ms} ms</span></div>
-            <div className="tool-one-line"><b>Input</b> {typeof call.input === "string" ? call.input : JSON.stringify(call.input).slice(0, 140)}</div>
-            <div className="tool-one-line"><b>Output</b> {call.output_summary}</div>
-          </div>
-        ))}
-      </div>
-    </details>
-  );
-}
-
 function CartPanel({ cart, sheetOpen, onClose, trackedOrderId }: { cart: Cart | null; sheetOpen: boolean; onClose: () => void; trackedOrderId: string | null }) {
   return (
-    <aside className={`live-panel ${sheetOpen ? "sheet-open" : ""}`} aria-label="Live cart and order">
+    <aside id="live-cart-panel" className={`live-panel ${sheetOpen ? "sheet-open" : ""}`} aria-label="Live cart and order">
       <button className="sheet-close" onClick={onClose} aria-label="Close live panel">×</button>
       <div className="panel-heading"><div><span className="panel-kicker">Live</span><h2>Cart</h2></div><span className="live-dot" aria-label="Live updates">●</span></div>
       {!cart || cart.items.length === 0 ? (
@@ -185,9 +167,9 @@ export default function ChatPage() {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [placed, setPlaced] = useState<{ id: string; total: number; eta: number } | null>(null);
   const [trackedOrderId, setTrackedOrderId] = useState<string | null>(null);
-  const [toolCallsByMessage, setToolCallsByMessage] = useState<Record<string, ToolRecord[]>>({});
   const [sheetOpen, setSheetOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const restoreConversationRef = useRef<string | null>(null);
   const messageListRef = useRef<HTMLDivElement>(null);
   const followMessages = useRef(true);
   const currentTurnTools = useRef<ToolRecord[]>([]);
@@ -236,7 +218,6 @@ export default function ChatPage() {
     },
     onFinish: ({ message }) => {
       const calls = [...currentTurnTools.current];
-      if (calls.length) setToolCallsByMessage(previous => ({ ...previous, [message.id]: calls }));
       const place = calls.map(parsePlaced).find(Boolean);
       if (place) {
         setMessages(previous => previous.map(item => item.id === message.id ? {
@@ -251,7 +232,10 @@ export default function ChatPage() {
   useEffect(() => {
     const requested = new URLSearchParams(window.location.search).get("conversation");
     if (requested) {
-      window.setTimeout(() => setConversationId(requested), 0);
+      window.setTimeout(() => {
+        restoreConversationRef.current = requested;
+        setConversationId(requested);
+      }, 0);
     }
   }, []);
 
@@ -272,10 +256,25 @@ export default function ChatPage() {
   }, []);
 
   useEffect(() => {
-    if (!conversationId) return;
-    fetch(`/api/chat/${conversationId}`, { credentials: "include" }).then(async response => {
+    if (
+      !conversationId ||
+      !profile ||
+      restoreConversationRef.current !== conversationId
+    ) {
+      return;
+    }
+
+    const restoredConversationId = conversationId;
+    restoreConversationRef.current = null;
+    let active = true;
+
+    void fetch(`/api/chat/${restoredConversationId}`, {
+      credentials: "include",
+    }).then(async (response) => {
       if (!response.ok) return;
       const body = await response.json();
+      if (!active) return;
+
       const restored: UIMessage[] = body.messages
         .filter((message: { role: string }) => message.role === "user" || message.role === "assistant")
         .map((message: { id: string; role: "user"|"assistant"; content: string; tool_calls: ToolRecord[]|null }) => ({
@@ -283,15 +282,10 @@ export default function ChatPage() {
           parts: [{ type: "text", text: message.content }],
         }));
       setMessages(restored);
-      const callsMap: Record<string, ToolRecord[]> = {};
-      for (const message of body.messages) {
-        if (message.role === "assistant" && message.tool_calls?.length) callsMap[message.id] = message.tool_calls;
-      }
-      setToolCallsByMessage(callsMap);
       const allCalls = body.messages.flatMap((message: { tool_calls: ToolRecord[] | null }) => message.tool_calls || []);
       const previewCall = [...allCalls].reverse().find((call: ToolRecord) => call.name === "preview_order" && !call.is_error);
       if (previewCall) {
-        const nextPreview = parsePreview(previewCall, profile?.address || "Profile address");
+        const nextPreview = parsePreview(previewCall, profile.address);
         if (nextPreview) setPreview(nextPreview);
       }
       const placedCall = [...allCalls].reverse().find((call: ToolRecord) => call.name === "place_order" && !call.is_error);
@@ -300,6 +294,10 @@ export default function ChatPage() {
         if (nextPlaced) { setPlaced(nextPlaced); setTrackedOrderId(nextPlaced.id); }
       }
     });
+
+    return () => {
+      active = false;
+    };
   }, [conversationId, setMessages, profile]);
 
   async function send(text: string) {
@@ -316,13 +314,14 @@ export default function ChatPage() {
   }
 
   function newChat() {
-    setMessages([]); setConversationId(""); setPreview(null); setPlaced(null); setTrackedOrderId(null); setToolCallsByMessage({});
+    restoreConversationRef.current = null;
+    setMessages([]); setConversationId(""); setPreview(null); setPlaced(null); setTrackedOrderId(null);
     window.history.replaceState({}, "", "/chat");
   }
 
   const errorText = error?.message || "";
   const isRateLimited = /429|rate.?limit|quota|resource_exhausted/i.test(errorText);
-  const isUnavailable = errorText.includes("LLM_UNAVAILABLE") || errorText.toLowerCase().includes("unavailable");
+  const isUnavailable = /LLM_UNAVAILABLE|unavailable|no output generated/i.test(errorText);
 
   useEffect(() => {
     const messageList = messageListRef.current;
@@ -367,8 +366,11 @@ export default function ChatPage() {
             ) : messages.map(message => (
               <article className={`message ${message.role}`} key={message.id}>
                 <div className="message-author">{message.role === "user" ? "You" : "Genie"}</div>
-                <div className="message-bubble">{textFromMessage(message)}</div>
-                {message.role === "assistant" && <ToolTrace calls={toolCallsByMessage[message.id] || []} />}
+                <div className="message-bubble">
+                  {message.role === "assistant"
+                    ? <ReactMarkdown>{textFromMessage(message)}</ReactMarkdown>
+                    : textFromMessage(message)}
+                </div>
               </article>
             ))}
             {status === "submitted" && <div className="message assistant"><div className="message-author">Genie</div><div className="thinking"><i/><i/><i/></div></div>}
@@ -377,7 +379,7 @@ export default function ChatPage() {
           </div>
 
           {error && (
-            <div className={`chat-error ${isRateLimited ? "rate" : ""}`} role="alert">
+            <div className={`chat-error ${isRateLimited ? "rate" : ""}`} role="alert" aria-live="assertive" aria-atomic="true">
               {isRateLimited ? "Genie is at its provider request limit. Please wait about a minute, then retry." : isUnavailable ? "LLM unavailable right now." : "Genie hit a snag."}
               <button onClick={() => {
                 clearError();
@@ -399,7 +401,7 @@ export default function ChatPage() {
 
         <CartPanel cart={cart} sheetOpen={sheetOpen} onClose={() => setSheetOpen(false)} trackedOrderId={trackedOrderId} />
         {trackedOrderId && <div className="mobile-tracking"><TrackingCard orderId={trackedOrderId} /></div>}
-        <button className="mobile-panel-button" onClick={() => setSheetOpen(true)}>Cart · ₹{cart?.subtotal ?? 0}</button>
+        <button className="mobile-panel-button" onClick={() => setSheetOpen(true)} aria-expanded={sheetOpen} aria-controls="live-cart-panel">Cart · ₹{cart?.subtotal ?? 0}</button>
       </section>
     </main>
   );

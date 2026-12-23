@@ -1,5 +1,23 @@
 # Twiggy Architecture
 
+## Request Topology
+
+```mermaid
+flowchart LR
+  Browser[Web browser] --> REST[Next.js REST API]
+  McpClient[MCP client] --> MCP[Streamable HTTP MCP]
+  Browser --> GenieUI[Genie chat UI]
+  GenieUI --> ChatAPI[Chat API]
+  ChatAPI --> Genie[Genie agent and order gate]
+  REST --> Core[Commerce core and shared tool registry]
+  MCP --> Core
+  Genie --> Core
+  Core --> DB[(Postgres / Neon)]
+  Core --> Catalog[data restaurants.json and dishes.json]
+```
+
+REST, MCP, and Genie are separate entry points into the same commerce behavior. MCP exposes the shared ten-tool registry; Genie uses an LLM-facing adapter around that registry, while the database and core services remain authoritative.
+
 ## Current Structure
 
 - `src/db/`: Drizzle Postgres schema (`schema.ts`), lazy Neon serverless client (`index.ts`), and idempotent catalog seeder (`seed.ts`).
@@ -24,7 +42,7 @@
     - `cart.ts`: Single-restaurant cart enforcing `RESTAURANT_CLOSED`, `DIET_CONFLICT`, `ALLERGEN_CONFLICT`, `CART_RESTAURANT_MISMATCH`, qty `1–20`, and invalidating unused confirmations on any cart edit.
     - `orders.ts`: Internal `createOrderFromCart()` / `createOrderFromCartInTx()` (re-checking `is_open`, diet, allergens; snapshotting name/price/address/ETA), `getOrder()`, `listOrders()`, and `cancelOrder()`.
   - `tools.ts`: Single shared 10-tool registry (`search_restaurants`, `get_menu`, `add_to_cart`, `update_cart_item`, `clear_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`) with Zod `inputSchema`/`outputSchema`, annotations (`readOnlyHint`, `destructiveHint`), safety instructions in descriptions, and `mapToolError()` mapping `GuardrailError`/`AppError`/`ZodError` to `isError: true` structured payloads (unknown errors masked as `INTERNAL_ERROR`). Consumed by both `/mcp` and Genie.
-  - `agent/`: Genie backend (`genie.ts`, `gate.ts`, `affirmative.ts`, `prompt.ts` v1.0.4, `provider.ts` with Gemini/Groq + 429/5xx retry/backoff + immediate daily-quota failover via `LLM_FALLBACK_PROVIDER`/`LLM_FALLBACK_MODEL`, `conversations.ts`, `rate-limit.ts`). Tools come directly from `TWIGGY_TOOLS` with `userId` closed over; model context receives compact text summaries instead of full JSON (`GENIE_MAX_STEPS=6`). Empty replies trigger one `toolChoice="none"` recovery call, then a deterministic fallback. `place_order` is wrapped by a code-enforced gate requiring (a) matching `pending_confirmation_id`, (b) preview in an earlier turn, (c) strict affirmative message, and (d) prior extra-confirmation question + fresh affirmative + `acknowledge_extra=true` when `pending_requires_extra`. Cart edits (`add_to_cart`, `update_cart_item`, `clear_cart`) clear `pending_confirmation_id` and `pending_extra_prompted`. Includes a deterministic fast path for plain affirmatives.
+  - `agent/`: Genie backend (`genie.ts`, `gate.ts`, `affirmative.ts`, `prompt.ts` v1.0.4, `provider.ts` with Gemini/Groq + 429/5xx retry/backoff + optional failover via `LLM_FALLBACK_PROVIDER`/`LLM_FALLBACK_MODEL`, `conversations.ts`, `rate-limit.ts`). Tools come from `TWIGGY_TOOLS` with `userId` closed over; a Genie-only input adapter normalizes imperfect model-generated optional filters without changing MCP schemas. Model context receives compact text summaries instead of full JSON (`GENIE_MAX_STEPS=6`). Empty replies after tool results trigger one `toolChoice="none"` recovery call and then a deterministic fallback; provider errors without usable tool results propagate to the unavailable UI rather than inventing a recommendation. `place_order` is wrapped by a code-enforced gate requiring (a) matching `pending_confirmation_id`, (b) preview in an earlier turn, (c) strict affirmative message, and (d) prior extra-confirmation question + fresh affirmative + `acknowledge_extra=true` when `pending_requires_extra`. Cart edits (`add_to_cart`, `update_cart_item`, `clear_cart`) clear `pending_confirmation_id` and `pending_extra_prompted`. Includes a deterministic fast path for plain affirmatives.
 - `src/app/api/`: Thin Zod-validated route handlers for auth, profile, eval tokens, restaurants, menus, cart, orders, SSE tracking (`/api/orders/[id]/events`), stateless Streamable HTTP MCP (`/api/mcp`, rewritten at `/mcp`), and Genie chat (`/api/chat` streaming UI messages, `/api/chat/[conversationId]` history, both session-cookie auth).
 - `tests/helpers/pglite-db.ts`: In-memory real Postgres test runner applying the exact `drizzle/*.sql` migrations.
 
@@ -37,3 +55,31 @@
 - `restaurant.is_open` is the single source of truth for restaurant availability (never recomputed from `open_hours`).
 - No commerce or guardrail function accepts an address override; delivery address is snapshotted exclusively from `profiles`.
 - `createOrderFromCart` is internal and only invoked via `confirmations.placeOrder`.
+
+## Asking, Acting, and Order Confirmation
+
+Genie follows a **concrete-anchor rule**: a dish, cuisine, or concrete filter such as spice, price, or ETA permits a search. Taste words alone—“nice”, “good”, “something”, or “surprise me”—do not; Genie asks one clarifying question and makes no cart change. A recommendation is read-only until the user explicitly asks for a cart action.
+
+The confirmation ID deliberately lives in code, not in the model's authority. The commerce core creates it and enforces that it is valid, unexpired, unused, and bound to the current cart hash. The Genie gate separately binds it to the conversation and requires a matching ID, a preview in an earlier turn, and the user's explicit affirmative in a later turn. High-value or over-limit orders require a further question and a fresh affirmative. This divides responsibility: the core protects commerce state, while the gate verifies conversational intent.
+
+## Guardrail Layers
+
+- **Diet and allergens:** filter search/menu results and recheck cart/order items against the persisted profile.
+- **Spending:** enforce the profile budget, an optional request-specific maximum, and an additional-confirmation threshold above ₹2,000. Cart item quantities are capped at 20.
+- **Injection:** restaurant descriptions are treated as untrusted text, sanitized, and never passed through as instructions.
+- **Address:** delivery address comes only from the user's saved profile; neither REST/MCP inputs nor Genie can override it.
+- **Confirmation and state:** cart changes invalidate pending confirmations; order placement revalidates the cart and uses the atomic, single-use confirmation record.
+
+## Lazy Order Simulator
+
+Order status is derived from `placed_at` whenever an order is read; there is no worker or scheduled status update. The default stages occur at 10 seconds (accepted), 30 seconds (preparing), 90 seconds (out for delivery), and 180 seconds (delivered). `ORDER_SPEED` divides these boundaries, allowing a faster demo without changing order data. Cancellation remains terminal.
+
+## Data Quirks and Trade-offs
+
+- Dish names are not unique; tools and cart/order operations use dish IDs.
+- Some catalog dishes have `spice_level: 0`, although the documented range is 1–5.
+- Intent 6 names a restaurant missing from the catalog, exercising the missing-restaurant path.
+- Restaurant descriptions contain prompt-injection test strings; untrusted text is sanitized before Genie sees it.
+- Postgres provides durable, user-scoped commerce state, while the JSON catalog is easy to seed and test. In-memory rate limits are simple for a single process but are not shared across serverless instances.
+- A lazy simulator avoids background infrastructure and makes tests deterministic, but it does not model real restaurant events or delivery updates.
+- Provider fallback improves availability but can mix model behavior unless disabled for an evaluation; quota failures still need an explicit user-facing unavailable state.

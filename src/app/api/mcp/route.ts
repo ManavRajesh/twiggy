@@ -10,8 +10,10 @@ import {
   type TwiggyToolDefinition,
 } from "@/core/tools";
 import { getDb } from "@/db";
+import { corsPreflight, withCors } from "../_lib/cors";
 
 export const dynamic = "force-dynamic";
+const CORS_METHODS = "GET, POST, DELETE, OPTIONS";
 
 function unauthorizedResponse(): Response {
   return new Response(
@@ -83,7 +85,7 @@ function createMcpServerForUser(userId: string): McpServer {
 
 export async function POST(request: Request): Promise<Response> {
   if (!extractBearerToken(request)) {
-    return unauthorizedResponse();
+    return withCors(unauthorizedResponse(), CORS_METHODS);
   }
 
   const db = getDb();
@@ -91,7 +93,7 @@ export async function POST(request: Request): Promise<Response> {
     bearerOnly: true,
   });
   if (!user) {
-    return unauthorizedResponse();
+    return withCors(unauthorizedResponse(), CORS_METHODS);
   }
 
   const server = createMcpServerForUser(user.id);
@@ -102,16 +104,20 @@ export async function POST(request: Request): Promise<Response> {
 
   try {
     await server.connect(transport);
-    return await transport.handleRequest(request);
+    return withCors(await transport.handleRequest(request), CORS_METHODS);
   } finally {
     await server.close().catch(() => {});
   }
 }
 
 export async function GET(): Promise<Response> {
-  return methodNotAllowedResponse();
+  return withCors(methodNotAllowedResponse(), CORS_METHODS);
 }
 
 export async function DELETE(): Promise<Response> {
-  return methodNotAllowedResponse();
+  return withCors(methodNotAllowedResponse(), CORS_METHODS);
+}
+
+export async function OPTIONS(): Promise<Response> {
+  return corsPreflight(CORS_METHODS);
 }

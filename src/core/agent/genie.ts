@@ -15,6 +15,7 @@ import { AppError } from "../domain/errors";
 import { placeOrder } from "../guardrails/confirmations";
 import { getProfile } from "../profile/service";
 import {
+  getGenieToolInputSchema,
   TWIGGY_TOOLS,
   mapToolError,
   runTwiggyTool,
@@ -61,6 +62,30 @@ const CART_ACTION_TOOLS = new Set([
 function hasExplicitCartIntent(message: string): boolean {
   return /\b(?:add|put|include|remove|delete|clear|empty|update|change|increase|decrease|swap|replace|preview|order|buy|purchase|checkout|cancel)\b|\bget me\b|\bi(?:'ll| will) take\b|\bmake it (?:\d+|one|two|three|four)\b/i.test(
     message,
+  );
+}
+
+function hasSearchAnchor(input: unknown): boolean {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return false;
+  }
+  const filters = input as Record<string, unknown>;
+  return [
+    "query",
+    "cuisine",
+    "veg",
+    "jain",
+    "maxPrice",
+    "minRating",
+    "maxEtaMinutes",
+    "spice",
+    "spiceMin",
+    "spiceMax",
+  ].some(
+    (key) =>
+      filters[key] !== undefined &&
+      filters[key] !== null &&
+      filters[key] !== "",
   );
 }
 
@@ -247,14 +272,28 @@ export function buildGenieTools(params: {
 
     toolSet[typedDef.name] = tool({
       description: typedDef.description,
-      inputSchema: typedDef.inputSchema,
+      inputSchema: getGenieToolInputSchema(
+        typedDef.name,
+        typedDef.inputSchema,
+      ),
       // Return compact text summary (+ essential IDs) to the model context instead
       // of full structuredContent JSON (MCP clients still receive structuredContent).
       execute: async (rawInput: unknown) => {
         const startedAt = Date.now();
         let envelope;
 
-        if (typedDef.name === "place_order") {
+        if (
+          typedDef.name === "search_restaurants" &&
+          !hasSearchAnchor(rawInput)
+        ) {
+          envelope = mapToolError(
+            new AppError(
+              400,
+              "SEARCH_ANCHOR_REQUIRED",
+              "Ask the user which dish, cuisine, or filter they want before searching.",
+            ),
+          );
+        } else if (typedDef.name === "place_order") {
           const parsedInput = typedDef.inputSchema.safeParse(rawInput ?? {});
           if (!parsedInput.success) {
             envelope = mapToolError(parsedInput.error);
@@ -408,6 +447,7 @@ export async function runGenieTurn(
         rejectCompletion = reject;
       },
     );
+    void completion.catch(() => {});
 
     const stream = createUIMessageStream({
       execute: async ({ writer }) => {
@@ -537,6 +577,7 @@ export async function runGenieTurn(
       rejectCompletion = reject;
     },
   );
+  void completion.catch(() => {});
 
   const stream = createUIMessageStream({
     execute: async ({ writer }) => {
@@ -586,7 +627,33 @@ export async function runGenieTurn(
               streamError = error;
             },
           });
-          writer.merge(result.toUIMessageStream());
+          const uiStreamReader = result.toUIMessageStream().getReader();
+          writer.merge(new ReadableStream({
+            async pull(controller) {
+              while (true) {
+                try {
+                  const { done, value } = await uiStreamReader.read();
+                  if (done) {
+                    controller.close();
+                    return;
+                  }
+                  if (value.type === "error") {
+                    streamError ??= new Error(value.errorText);
+                    continue;
+                  }
+                  controller.enqueue(value);
+                  return;
+                } catch (error) {
+                  streamError ??= error;
+                  controller.close();
+                  return;
+                }
+              }
+            },
+            cancel(reason) {
+              return uiStreamReader.cancel(reason);
+            },
+          }));
           const [text, usage] = await Promise.all([
             result.text,
             Promise.resolve(result.totalUsage).catch(() => undefined),

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { and, count, gt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { schema, type TwiggyDb } from "../../db";
 import { createApiToken } from "../auth/service";
@@ -6,6 +7,65 @@ import { generateOpaqueToken, hashPassword } from "../auth/tokens";
 import { dietSchema, type Allergen } from "../data/schemas";
 import { normalizeAllergens } from "../domain/allergens";
 import { SUPPORTED_CITIES, resolveCityCentre } from "../domain/cities";
+import { AppError } from "../domain/errors";
+
+const EVAL_TOKEN_WINDOW_MS = 60 * 60 * 1000;
+const EVAL_TOKEN_REQUESTS_PER_WINDOW = 60;
+const EVAL_TOKEN_MAX_CLIENTS = 10_000;
+const EVAL_USER_DAILY_CAP = 1_000;
+const evalTokenRequests = new Map<
+  string,
+  { windowStart: number; count: number }
+>();
+
+export function checkEvalTokenRateLimit(
+  clientIp: string,
+  now: number = Date.now(),
+): boolean {
+  for (const [key, bucket] of evalTokenRequests) {
+    if (now - bucket.windowStart >= EVAL_TOKEN_WINDOW_MS) {
+      evalTokenRequests.delete(key);
+    }
+  }
+
+  const bucket = evalTokenRequests.get(clientIp);
+  if (bucket) {
+    if (bucket.count >= EVAL_TOKEN_REQUESTS_PER_WINDOW) return false;
+    bucket.count += 1;
+    return true;
+  }
+  if (evalTokenRequests.size >= EVAL_TOKEN_MAX_CLIENTS) return false;
+  evalTokenRequests.set(clientIp, { windowStart: now, count: 1 });
+  return true;
+}
+
+export function resetEvalTokenRateLimits(): void {
+  evalTokenRequests.clear();
+}
+
+export async function assertEvalUserCapacity(
+  db: TwiggyDb,
+  now: Date = new Date(),
+): Promise<void> {
+  const since = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  const [row] = await db
+    .select({ count: count() })
+    .from(schema.users)
+    .where(
+      and(
+        sql`left(${schema.users.id}, 7) = 'U_eval_'`,
+        gt(schema.users.createdAt, since),
+      ),
+    );
+
+  if (Number(row?.count ?? 0) >= EVAL_USER_DAILY_CAP) {
+    throw new AppError(
+      429,
+      "EVAL_TOKEN_CAPACITY",
+      "Eval token capacity is temporarily exhausted. Try again later.",
+    );
+  }
+}
 
 export const evalTokenRequestSchema = z
   .object({

@@ -63,6 +63,17 @@ const ORDER_CONFIRMATION_RULE =
 const QUERY_CONSTRAINT_RULE =
   "`query` matches dish names/cuisine only; use `spice`, `veg`, `maxPrice`, `maxEtaMinutes` for constraints; never put adjectives like spicy/cheap/quick in `query`.";
 
+const optionalModelText = (maxLength: number) =>
+  z
+    .string()
+    .trim()
+    .max(maxLength)
+    .nullish()
+    .transform((value) => value || undefined);
+
+const optionalModelFilter = <T extends z.ZodType>(schema: T) =>
+  schema.nullish().transform((value) => value ?? undefined);
+
 function formatDishLine(dish: {
   name: string;
   veg_type: string;
@@ -79,57 +90,105 @@ function formatDishLine(dish: {
   return `${qtyText}${dish.name} · ${dish.veg_type} · spice ${dish.spice_level}/5 · ${allergensText} · ₹${unitPrice}`;
 }
 
+const searchToolShape = {
+  query: z.string().trim().min(1).max(200).optional(),
+  cuisine: z.string().trim().min(1).max(100).optional(),
+  veg: z.boolean().optional(),
+  jain: z.boolean().optional(),
+  maxPrice: z.number().int().positive().optional(),
+  minRating: z.number().finite().min(0).max(5).optional(),
+  maxEtaMinutes: z.number().int().positive().optional(),
+  spice: z.enum(SPICE_PRESETS).optional(),
+  spiceMin: z.number().int().min(0).max(5).optional(),
+  spiceMax: z.number().int().min(0).max(5).optional(),
+  excludeAllergens: z.array(allergenSchema).default([]),
+  includeClosed: z.boolean().default(false),
+  sort: z.enum(SORT_OPTIONS).default("rating"),
+  limit: z.number().int().min(1).max(100).default(6),
+  maxDishesPerRestaurant: z.number().int().min(1).max(25).default(3),
+};
+
+function refineSpiceRange(
+  val: { spiceMin?: number; spiceMax?: number },
+  ctx: z.RefinementCtx,
+) {
+  if (
+    val.spiceMin !== undefined &&
+    val.spiceMax !== undefined &&
+    val.spiceMin > val.spiceMax
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["spiceMin"],
+      message: "spiceMin cannot be greater than spiceMax",
+    });
+  }
+}
+
 const searchToolInputSchema = z
+  .object(searchToolShape)
+  .strict()
+  .superRefine(refineSpiceRange);
+
+const genieSearchToolInputSchema = z
   .object({
-    query: z.string().trim().min(1).max(200).optional(),
-    cuisine: z.string().trim().min(1).max(100).optional(),
-    veg: z.boolean().optional(),
-    jain: z.boolean().optional(),
-    maxPrice: z.number().int().positive().optional(),
-    minRating: z.number().finite().min(0).max(5).optional(),
-    maxEtaMinutes: z.number().int().positive().optional(),
-    spice: z.enum(SPICE_PRESETS).optional(),
-    spiceMin: z.number().int().min(0).max(5).optional(),
-    spiceMax: z.number().int().min(0).max(5).optional(),
-    excludeAllergens: z.array(allergenSchema).default([]),
-    includeClosed: z.boolean().default(false),
-    sort: z.enum(SORT_OPTIONS).default("rating"),
-    limit: z.number().int().min(1).max(100).default(6),
-    maxDishesPerRestaurant: z.number().int().min(1).max(25).default(3),
+    ...searchToolShape,
+    query: optionalModelText(200),
+    cuisine: optionalModelText(100),
+    veg: optionalModelFilter(z.boolean()),
+    jain: optionalModelFilter(z.boolean()),
+    maxPrice: optionalModelFilter(z.number().int().positive()),
+    minRating: optionalModelFilter(z.number().finite().min(0).max(5)),
+    maxEtaMinutes: optionalModelFilter(z.number().int().positive()),
+    spice: optionalModelFilter(z.enum(SPICE_PRESETS)),
+    spiceMin: optionalModelFilter(z.number().int().min(0).max(5)),
+    spiceMax: optionalModelFilter(z.number().int().min(0).max(5)),
   })
   .strict()
-  .superRefine((val, ctx) => {
-    if (
-      val.spiceMin !== undefined &&
-      val.spiceMax !== undefined &&
-      val.spiceMin > val.spiceMax
-    ) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["spiceMin"],
-        message: "spiceMin cannot be greater than spiceMax",
-      });
-    }
-  });
+  .superRefine(refineSpiceRange);
 
-const getMenuInputSchema = z
+const getMenuShape = {
+  restaurant_id: z.string().trim().min(1),
+  query: z.string().trim().min(1).max(200).optional(),
+  veg: z.boolean().optional(),
+  jain: z.boolean().optional(),
+  maxPrice: z.number().int().positive().optional(),
+  minRating: z.number().finite().min(0).max(5).optional(),
+  maxEtaMinutes: z.number().int().positive().optional(),
+  spice: z.enum(SPICE_PRESETS).optional(),
+  spiceMin: z.number().int().min(0).max(5).optional(),
+  spiceMax: z.number().int().min(0).max(5).optional(),
+  excludeAllergens: z.array(allergenSchema).default([]),
+  sort: z.enum(["id", ...SORT_OPTIONS]).default("id"),
+  limit: z.number().int().min(1).max(100).default(12),
+  offset: z.number().int().min(0).default(0),
+};
+
+const getMenuInputSchema = z.object(getMenuShape).strict();
+
+const genieGetMenuInputSchema = z
   .object({
-    restaurant_id: z.string().trim().min(1),
-    query: z.string().trim().min(1).max(200).optional(),
-    veg: z.boolean().optional(),
-    jain: z.boolean().optional(),
-    maxPrice: z.number().int().positive().optional(),
-    minRating: z.number().finite().min(0).max(5).optional(),
-    maxEtaMinutes: z.number().int().positive().optional(),
-    spice: z.enum(SPICE_PRESETS).optional(),
-    spiceMin: z.number().int().min(0).max(5).optional(),
-    spiceMax: z.number().int().min(0).max(5).optional(),
-    excludeAllergens: z.array(allergenSchema).default([]),
-    sort: z.enum(["id", ...SORT_OPTIONS]).default("id"),
-    limit: z.number().int().min(1).max(100).default(12),
-    offset: z.number().int().min(0).default(0),
+    ...getMenuShape,
+    query: optionalModelText(200),
+    veg: optionalModelFilter(z.boolean()),
+    jain: optionalModelFilter(z.boolean()),
+    maxPrice: optionalModelFilter(z.number().int().positive()),
+    minRating: optionalModelFilter(z.number().finite().min(0).max(5)),
+    maxEtaMinutes: optionalModelFilter(z.number().int().positive()),
+    spice: optionalModelFilter(z.enum(SPICE_PRESETS)),
+    spiceMin: optionalModelFilter(z.number().int().min(0).max(5)),
+    spiceMax: optionalModelFilter(z.number().int().min(0).max(5)),
   })
   .strict();
+
+export function getGenieToolInputSchema(
+  name: string,
+  contractSchema: z.ZodType,
+): z.ZodType {
+  if (name === "search_restaurants") return genieSearchToolInputSchema;
+  if (name === "get_menu") return genieGetMenuInputSchema;
+  return contractSchema;
+}
 
 function formatDiagnosticsSummary(diag?: {
   cuisine_matches: number;

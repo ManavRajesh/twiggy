@@ -12,7 +12,7 @@ import {
   createTestDb,
   type TestDbContext,
 } from "../../../../tests/helpers/pglite-db";
-import { DELETE, GET, POST } from "./route";
+import { DELETE, GET, OPTIONS, POST } from "./route";
 
 let ctx: TestDbContext;
 
@@ -100,6 +100,17 @@ describe("stateless MCP server (/mcp)", () => {
     const delRes = await DELETE();
     expect(delRes.status).toBe(405);
 
+    const preflight = await OPTIONS();
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("Access-Control-Allow-Methods")).toContain(
+      "OPTIONS",
+    );
+    for (const header of ["Authorization", "Content-Type", "Accept", "mcp-session-id"]) {
+      expect(preflight.headers.get("Access-Control-Allow-Headers")).toContain(
+        header,
+      );
+    }
+
     // No auth header
     const noAuth = await POST(
       new Request("http://localhost/mcp", {
@@ -110,6 +121,7 @@ describe("stateless MCP server (/mcp)", () => {
     );
     expect(noAuth.status).toBe(401);
     expect(noAuth.headers.get("WWW-Authenticate")).toContain("Bearer");
+    expect(noAuth.headers.get("Access-Control-Allow-Origin")).toBe("*");
     const noAuthJson = await noAuth.json();
     expect(noAuthJson.jsonrpc).toBe("2.0");
     expect(noAuthJson.error.code).toBe(-32001);
@@ -184,6 +196,37 @@ describe("stateless MCP server (/mcp)", () => {
       for (const destructive of ["place_order", "cancel_order", "clear_cart"]) {
         expect(byName.get(destructive)?.annotations?.destructiveHint).toBe(true);
       }
+
+      const searchProperties = (
+        byName.get("search_restaurants")?.inputSchema as {
+          properties?: Record<string, Record<string, unknown>>;
+        }
+      ).properties;
+      expect(searchProperties?.query).toMatchObject({
+        type: "string",
+        minLength: 1,
+      });
+      expect(searchProperties?.spiceMin).toMatchObject({
+        type: "integer",
+        minimum: 0,
+        maximum: 5,
+      });
+      expect(searchProperties?.spiceMin).not.toHaveProperty("nullable", true);
+
+      const menuProperties = (
+        byName.get("get_menu")?.inputSchema as {
+          properties?: Record<string, Record<string, unknown>>;
+        }
+      ).properties;
+      expect(menuProperties?.query).toMatchObject({
+        type: "string",
+        minLength: 1,
+      });
+      expect(menuProperties?.spiceMin).toMatchObject({
+        type: "integer",
+        minimum: 0,
+        maximum: 5,
+      });
     } finally {
       await client.close();
     }

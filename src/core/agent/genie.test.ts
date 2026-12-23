@@ -148,6 +148,48 @@ describe("Genie agent backend and code-enforced order gate", () => {
     expect(cartActionTools).toHaveProperty("add_to_cart");
     expect(cartActionTools).toHaveProperty("preview_order");
   });
+
+  it("normalizes empty model search filters without running an unbounded search", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "empty-search-filters@example.com",
+      password: "password-12345",
+      name: "Empty Search Filters User",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    const model = createScriptedModel([
+      {
+        type: "tool",
+        toolName: "search_restaurants",
+        input: {
+          query: "",
+          cuisine: "",
+          maxEtaMinutes: null,
+          spiceMin: null,
+          spiceMax: null,
+        },
+      },
+      { type: "text", text: "What dish or cuisine would you like?" },
+    ]);
+
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "something nice",
+      model,
+    });
+    const done = await drainTurn(turn);
+
+    expect(done.result.toolCalls[0]?.is_error).toBe(true);
+    expect(done.result.toolCalls[0]?.output_summary).toContain(
+      "SEARCH_ANCHOR_REQUIRED",
+    );
+    expect(done.result.assistantText).toBe(
+      "What dish or cuisine would you like?",
+    );
+  });
+
   beforeAll(async () => {
     ctx = await createTestDb();
     await seedCatalog(ctx.db);
@@ -897,6 +939,57 @@ describe("Genie agent backend and code-enforced order gate", () => {
       expect(done.result.assistantText).toContain("South Indian");
     } finally {
       warnSpy.mockRestore();
+    }
+  });
+
+  it("fails over cleanly when the primary stream generates no output", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "empty-stream-fallback@example.com",
+      password: "password-12345",
+      name: "Empty Stream Fallback User",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+
+    const primaryEmptyModel = new MockLanguageModelV4({
+      doStream: async () => ({
+        stream: simulateReadableStream({ chunks: [] }),
+      }),
+    });
+    const fallbackModel = createScriptedModel([
+      {
+        type: "text",
+        text: "What would you like in Bengaluru: South Indian, North Indian, or Chinese?",
+      },
+    ]);
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const turn = await runGenieTurn({
+        db: ctx.db,
+        userId: user.user.id,
+        message: "something nice",
+        model: primaryEmptyModel,
+        providerName: "google",
+        modelId: "gemini-3.8-flash",
+        fallbackModel,
+        fallbackProviderName: "groq",
+        fallbackModelId: "openai/gpt-oss-20b",
+      });
+      const done = await drainTurn(turn);
+
+      expect(done.result.provider).toBe("groq");
+      expect(done.result.fallbackUsed).toBe(true);
+      expect(done.result.assistantText).toContain("South Indian");
+      expect(done.chunks).not.toContainEqual(
+        expect.objectContaining({ type: "error" }),
+      );
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
     }
   });
 
