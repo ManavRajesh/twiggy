@@ -284,6 +284,8 @@ export const chatMessages = pgTable("chat_messages", {
   role: text("role").notNull(),
   content: text("content").notNull(),
   toolCalls: jsonb("tool_calls"),
+  provider: text("provider"),
+  model: text("model"),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
     .defaultNow(),

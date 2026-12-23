@@ -20,6 +20,7 @@ export interface TurnTranscript {
   outputTokens: number;
   provider?: string;
   model?: string;
+  fallbackUsed?: boolean;
 }
 
 export interface DbDishSnapshot {

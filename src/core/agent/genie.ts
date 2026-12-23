@@ -15,6 +15,7 @@ import { AppError } from "../domain/errors";
 import { placeOrder } from "../guardrails/confirmations";
 import { getProfile } from "../profile/service";
 import {
+  getGenieToolDescription,
   getGenieToolInputSchema,
   TWIGGY_TOOLS,
   mapToolError,
@@ -39,7 +40,10 @@ import {
   isCartMutatingTool,
   type ConversationGateState,
 } from "./gate";
-import { buildGenieSystemPrompt } from "./prompt";
+import {
+  buildGenieSystemPrompt,
+  formatGenieProfile,
+} from "./prompt";
 import {
   createLanguageModel,
   isRateLimitError,
@@ -50,6 +54,9 @@ import {
 import { checkUserRateLimit, type RateLimitConfig } from "./rate-limit";
 
 export const GENIE_MAX_STEPS = 6;
+const FALLBACK_INPUT_TOKEN_BUDGET = 6_000;
+const FALLBACK_MAX_OUTPUT_TOKENS = 768;
+const BUSY_MESSAGE = "The assistant is busy, please try again in a minute.";
 
 const CART_ACTION_TOOLS = new Set([
   "add_to_cart",
@@ -59,10 +66,28 @@ const CART_ACTION_TOOLS = new Set([
   "cancel_order",
 ]);
 
-function hasExplicitCartIntent(message: string): boolean {
-  return /\b(?:add|put|include|remove|delete|clear|empty|update|change|increase|decrease|swap|replace|preview|order|buy|purchase|checkout|cancel)\b|\bget me\b|\bi(?:'ll| will) take\b|\bmake it (?:\d+|one|two|three|four)\b/i.test(
+function hasConcreteAnchor(message: string): boolean {
+  return /(?:₹\s*\d+|\b\d+\s*(?:min|mins|minutes?)\b|\b(?:spic(?:y|e)|mild|hot|sweet|under|below|within|less than|cheaper|faster|cuisine|dish|biryani|dosa|idli|paneer|chinese|south indian|north indian|italian|mexican|thai|pizza|burger|pasta|chole|manchurian)\b)/i.test(
     message,
   );
+}
+
+function hasExplicitCartIntent(message: string): boolean {
+  return (
+    /\b(?:add|put|include|remove|delete|clear|empty|update|change|increase|decrease|swap|replace|preview|order|buy|purchase|checkout|cancel)\b|\bget me\b|\bi(?:'ll| will) take\b|\bmake it (?:\d+|one|two|three|four)\b/i.test(
+      message,
+    ) || hasConcreteAnchor(message)
+  );
+}
+
+function hasExplicitCartEditIntent(message: string): boolean {
+  return /\b(?:add|put|include|remove|delete|clear|empty|update|change|increase|decrease|swap|replace)\b|\bmake it (?:\d+|one|two|three|four)\b/i.test(
+    message,
+  );
+}
+
+function hasExplicitCancelIntent(message: string): boolean {
+  return /\bcancel\b/i.test(message);
 }
 
 function hasSearchAnchor(input: unknown): boolean {
@@ -135,18 +160,90 @@ export interface GenieTurnResult {
   }>;
 }
 
+type HistoryMessage = {
+  role: string;
+  content: string;
+  tool_calls?: PersistedToolCall[] | null;
+};
+
+function isQuantityReference(message: string): boolean {
+  return /\bmake it (?:\d+|one|two|three|four)\b/i.test(message);
+}
+
+function getLastSearchSummary(history: HistoryMessage[]): string | null {
+  for (let index = history.length - 1; index >= 0; index--) {
+    const calls = history[index]?.tool_calls;
+    const search = calls?.find(
+      (call) =>
+        (call.name === "search_restaurants" || call.name === "get_menu") &&
+        !call.is_error,
+    );
+    if (search) return search.output_summary.slice(0, 600);
+  }
+  return null;
+}
+
 function buildModelMessages(
-  history: Array<{ role: string; content: string }>,
+  history: HistoryMessage[],
+  currentMessage: string,
 ): ModelMessage[] {
   const messages: ModelMessage[] = [];
-  for (const row of history) {
+  const rows = history.slice(-5);
+  const recentSearch = isQuantityReference(currentMessage)
+    ? getLastSearchSummary(history.slice(0, -1))
+    : null;
+
+  for (const [index, row] of rows.entries()) {
+    const content =
+      row.content.length > 700 ? `${row.content.slice(0, 697)}...` : row.content;
     if (row.role === "user") {
-      messages.push({ role: "user", content: row.content });
+      if (recentSearch && index === rows.length - 1) {
+        messages.push({
+          role: "assistant",
+          content: `Most recent safe search results (top-ranked dish first; use its dish ID if the cart is empty): ${recentSearch}`,
+        });
+      }
+      messages.push({ role: "user", content });
     } else if (row.role === "assistant") {
-      messages.push({ role: "assistant", content: row.content });
+      messages.push({ role: "assistant", content });
     }
   }
   return messages;
+}
+
+function estimateTokens(text: string): number {
+  return Math.ceil(new TextEncoder().encode(text).length / 3);
+}
+
+function estimateModelContext(
+  system: string,
+  profile: string,
+  messages: ModelMessage[],
+  tools: ToolSet,
+): { system: number; profile: number; tools: number; history: number; total: number } {
+  const toolDefinitions = Object.keys(tools).map((name) => {
+    const definition = TWIGGY_TOOLS.find((item) => item.name === name);
+    if (!definition) return { name };
+    const typedDefinition = definition as unknown as TwiggyToolDefinition;
+    return {
+      name,
+      description: getGenieToolDescription(name),
+      inputSchema: z.toJSONSchema(
+        getGenieToolInputSchema(name, typedDefinition.inputSchema),
+        { unrepresentable: "any" },
+      ),
+    };
+  });
+  const systemTokens = estimateTokens(system);
+  const toolsTokens = estimateTokens(JSON.stringify(toolDefinitions));
+  const historyTokens = estimateTokens(JSON.stringify(messages));
+  return {
+    system: systemTokens,
+    profile: estimateTokens(profile),
+    tools: toolsTokens,
+    history: historyTokens,
+    total: systemTokens + toolsTokens + historyTokens,
+  };
 }
 
 function summarizeOutput(envelope: {
@@ -155,6 +252,58 @@ function summarizeOutput(envelope: {
 }): string {
   const text = envelope.content[0]?.text ?? "";
   return text.length > 600 ? `${text.slice(0, 597)}...` : text;
+}
+
+function summarizeEmptySearchForGenie(
+  toolName: string,
+  structuredContent: unknown,
+): string | null {
+  if (
+    toolName !== "search_restaurants" ||
+    typeof structuredContent !== "object" ||
+    structuredContent === null
+  ) {
+    return null;
+  }
+  const result = structuredContent as {
+    city?: unknown;
+    restaurants?: unknown;
+    diagnostics?: Record<string, unknown>;
+  };
+  if (
+    !Array.isArray(result.restaurants) ||
+    result.restaurants.length > 0 ||
+    typeof result.diagnostics !== "object" ||
+    result.diagnostics === null
+  ) {
+    return null;
+  }
+  const diagnostics = result.diagnostics;
+  const reasons = [
+    ["cuisine matches", "cuisine_matches"],
+    ["excluded by allergens", "hidden_by_allergen"],
+    ["excluded by diet", "hidden_by_diet"],
+    ["over price", "over_price"],
+    ["over ETA", "over_eta"],
+    ["spice mismatches", "spice_mismatch"],
+    ["closed", "closed"],
+  ]
+    .map(([label, key]) =>
+      typeof diagnostics[key!] === "number"
+        ? `${diagnostics[key!]} ${label}`
+        : null,
+    )
+    .filter((reason): reason is string => reason !== null)
+    .join("; ");
+  const cuisines = Array.isArray(diagnostics.available_cuisines_in_city)
+    ? diagnostics.available_cuisines_in_city.filter(
+        (cuisine): cuisine is string => typeof cuisine === "string",
+      )
+    : [];
+  const alternativeText =
+    cuisines.length > 0 ? ` Available cuisines: ${cuisines.join(", ")}.` : "";
+  const city = typeof result.city === "string" ? result.city : "your city";
+  return `Found 0 restaurant(s) in ${city}. Why no matches: ${reasons || "no safe items matched the filters"}.${alternativeText}`;
 }
 
 function buildDeterministicFallbackReply(
@@ -184,7 +333,16 @@ function buildDeterministicFallbackReply(
         const rawRows = searchResult[3] ?? "";
         const count = Number(countText);
         if (count === 0) {
-          return `I couldn't find matching options in ${city}. Try another cuisine or relax a filter.`;
+          const reasons = rawRows.replace(/^Why no matches:\s*/i, "");
+          const cuisines = rawRows.match(/Available cuisines:\s*([^.]+)/i)?.[1];
+          const reasonText = reasons
+            .split(" Available cuisines:")[0]
+            ?.replace(/\.$/, "");
+          const explanation = reasonText ? ` ${reasonText}.` : "";
+          const alternative = cuisines
+            ? ` Available cuisines include ${cuisines.trim()}.`
+            : "";
+          return `I couldn't find a match in ${city}.${explanation}${alternative} Would you like to try a different filter?`;
         }
         const rows = rawRows
           .split(" | ")
@@ -220,7 +378,7 @@ function buildDeterministicFallbackReply(
     return lastTool.output_summary;
   }
 
-  return "I'm sorry, I couldn't generate a response just now. Could you please clarify what you'd like to order?";
+  return BUSY_MESSAGE;
 }
 
 function extractLastAssistantMessage(
@@ -263,15 +421,27 @@ export function buildGenieTools(params: {
   let previewedInThisTurn = false;
   const toolSet: ToolSet = {};
   const allowCartActions = hasExplicitCartIntent(currentUserMessage);
+  const allowCartEdits = hasExplicitCartEditIntent(currentUserMessage);
+  const allowCancel = hasExplicitCancelIntent(currentUserMessage);
 
   for (const def of TWIGGY_TOOLS) {
     const typedDef = def as unknown as TwiggyToolDefinition;
     if (CART_ACTION_TOOLS.has(typedDef.name) && !allowCartActions) {
       continue;
     }
+    if (
+      (typedDef.name === "update_cart_item" ||
+        typedDef.name === "clear_cart") &&
+      !allowCartEdits
+    ) {
+      continue;
+    }
+    if (typedDef.name === "cancel_order" && !allowCancel) {
+      continue;
+    }
 
     toolSet[typedDef.name] = tool({
-      description: typedDef.description,
+    description: getGenieToolDescription(typedDef.name),
       inputSchema: getGenieToolInputSchema(
         typedDef.name,
         typedDef.inputSchema,
@@ -357,7 +527,11 @@ export function buildGenieTools(params: {
           }
         }
 
-        const summary = summarizeOutput(envelope);
+        const summary =
+          summarizeEmptySearchForGenie(
+            typedDef.name,
+            envelope.structuredContent,
+          ) ?? summarizeOutput(envelope);
         const record: PersistedToolCall = {
           name: typedDef.name,
           input: rawInput ?? {},
@@ -494,6 +668,10 @@ export async function runGenieTurn(
 
         const textId = `txt_fast_${Date.now()}`;
         writer.write({ type: "data-tool-call", data: toolRecord });
+        writer.write({
+          type: "data-provider",
+          data: { provider: "fast-path", model: "deterministic", fallbackUsed: false },
+        });
         writer.write({ type: "text-start", id: textId });
         writer.write({ type: "text-delta", id: textId, delta: assistantText });
         writer.write({ type: "text-end", id: textId });
@@ -504,6 +682,8 @@ export async function runGenieTurn(
           role: "assistant",
           content: assistantText,
           toolCalls: [toolRecord],
+          provider: "fast-path",
+          model: "deterministic",
         });
 
         resolveCompletion({
@@ -562,9 +742,9 @@ export async function runGenieTurn(
 
   const system = buildGenieSystemPrompt(profile);
   const modelMessages = buildModelMessages([
-    ...priorHistory.messages.slice(-8),
+    ...priorHistory.messages,
     { role: "user", content: message },
-  ]);
+  ], message);
   const recordedToolCalls: PersistedToolCall[] = [];
 
   let resolveCompletion!: (
@@ -601,11 +781,21 @@ export async function runGenieTurn(
           },
           now: () => options.now ?? new Date(),
         });
+        const contextEstimate = estimateModelContext(
+          system,
+          formatGenieProfile(profile),
+          modelMessages,
+          tools,
+        );
+        console.info(
+          `[genie] context tokens estimate: system=${contextEstimate.system} (profile=${contextEstimate.profile}, included), tools=${contextEstimate.tools}, history=${contextEstimate.history}, total=${contextEstimate.total}`,
+        );
 
         let activeModel = primaryModel;
         let activeProvider = primaryProvider;
         let activeModelId = primaryModelId;
         let fallbackUsed = false;
+        let skipModelRecovery = false;
 
         let assistantText = "";
         let totalUsage: {
@@ -614,7 +804,10 @@ export async function runGenieTurn(
           totalTokens?: number;
         } = {};
 
-        const attemptStream = async (modelToUse: LanguageModel) => {
+        const attemptStream = async (
+          modelToUse: LanguageModel,
+          maxOutputTokens?: number,
+        ) => {
           let streamError: unknown;
           const result = streamText({
             model: modelToUse,
@@ -623,6 +816,7 @@ export async function runGenieTurn(
             tools,
             stopWhen: stepCountIs(GENIE_MAX_STEPS),
             maxRetries: 0,
+            ...(maxOutputTokens ? { maxOutputTokens } : {}),
             onError: ({ error }) => {
               streamError = error;
             },
@@ -674,24 +868,44 @@ export async function runGenieTurn(
             fallbackModel &&
             isQuotaOrServerError(streamErr)
           ) {
-            console.warn(
-              `[genie] Primary provider ${primaryProvider}/${primaryModelId} failed (${streamErr instanceof Error ? streamErr.message : "error"}); failing over to ${fallbackProvider}/${fallbackModelId}.`,
-            );
-            activeModel = fallbackModel;
-            activeProvider = fallbackProvider;
-            activeModelId = fallbackModelId;
-            fallbackUsed = true;
-            const out = await attemptStream(activeModel);
-            assistantText = out.text;
-            totalUsage = out.usage;
+            if (contextEstimate.total > FALLBACK_INPUT_TOKEN_BUDGET) {
+              console.warn(
+                `[genie] fallback skipped: estimated input ${contextEstimate.total} exceeds ${FALLBACK_INPUT_TOKEN_BUDGET} tokens.`,
+              );
+              activeProvider = "deterministic";
+              activeModelId = "busy-fallback";
+              skipModelRecovery = true;
+            } else {
+              activeModel = fallbackModel;
+              activeProvider = fallbackProvider;
+              activeModelId = fallbackModelId;
+              fallbackUsed = true;
+              console.warn(
+                `[genie] fallback provider used: ${fallbackProvider}/${fallbackModelId}`,
+              );
+              try {
+                const out = await attemptStream(
+                  activeModel,
+                  FALLBACK_MAX_OUTPUT_TOKENS,
+                );
+                assistantText = out.text;
+                totalUsage = out.usage;
+              } catch (fallbackError) {
+                console.warn(
+                  `[genie] fallback provider failed (${fallbackError instanceof Error ? fallbackError.name : "unknown error"}); returning busy message.`,
+                );
+                activeProvider = "deterministic";
+                activeModelId = "busy-fallback";
+                skipModelRecovery = true;
+              }
+            }
           } else if (recordedToolCalls.length === 0) {
-            throw streamErr;
+            console.warn("[genie] provider unavailable; returning busy message.");
+            activeProvider = "deterministic";
+            activeModelId = "busy-fallback";
+            skipModelRecovery = true;
           } else {
-            console.warn(
-              "[genie] Stream ended with error after tool calls:",
-              streamErr instanceof Error ? streamErr.message : "Unknown error",
-            );
-            assistantText = buildDeterministicFallbackReply(recordedToolCalls);
+            console.warn("[genie] stream failed after tool calls; using tool summary.");
           }
         }
 
@@ -707,35 +921,46 @@ export async function runGenieTurn(
               : "No tool calls returned data.";
 
           let recovered = "";
-          try {
-            const extra = await generateText({
-              model: activeModel,
-              system,
-              messages: [
-                ...modelMessages,
-                {
-                  role: "user",
-                  content: `${toolContext}\n\nReply to the user now, summarising what you found or why nothing could be done.`,
-                },
-              ],
-              tools,
-              toolChoice: "none",
-              maxRetries: 0,
-            });
-            recovered = (extra.text ?? "").trim();
-            inputTokens += extra.totalUsage?.inputTokens ?? 0;
-            outputTokens += extra.totalUsage?.outputTokens ?? 0;
-          } catch (recoverErr) {
-            console.warn(
-              "[genie] Empty-reply recovery generation failed:",
-              recoverErr instanceof Error
-                ? recoverErr.message
-                : "Unknown error",
-            );
+          const canRecoverWithModel =
+            !skipModelRecovery &&
+            (activeProvider !== fallbackProvider ||
+              contextEstimate.total <= FALLBACK_INPUT_TOKEN_BUDGET);
+          if (canRecoverWithModel) {
+            try {
+              const extra = await generateText({
+                model: activeModel,
+                system,
+                messages: [
+                  ...modelMessages,
+                  {
+                    role: "user",
+                    content: `${toolContext}\n\nReply to the user now. Explain why no matches were found using the diagnostics, or summarize the preview.`,
+                  },
+                ],
+                tools,
+                toolChoice: "none",
+                maxRetries: 0,
+                ...(fallbackUsed
+                  ? { maxOutputTokens: FALLBACK_MAX_OUTPUT_TOKENS }
+                  : {}),
+              });
+              recovered = (extra.text ?? "").trim();
+              inputTokens += extra.totalUsage?.inputTokens ?? 0;
+              outputTokens += extra.totalUsage?.outputTokens ?? 0;
+            } catch (recoverError) {
+              console.warn(
+                `[genie] final-text generation failed (${recoverError instanceof Error ? recoverError.name : "unknown error"}); using deterministic reply.`,
+              );
+            }
           }
 
-          assistantText =
-            recovered || buildDeterministicFallbackReply(recordedToolCalls);
+          assistantText = recovered || buildDeterministicFallbackReply(recordedToolCalls);
+          if (!recovered) {
+            activeProvider = "deterministic";
+            activeModelId = recordedToolCalls.length > 0
+              ? "tool-summary"
+              : "busy-fallback";
+          }
 
           const fallbackId = `txt_recover_${Date.now()}`;
           writer.write({ type: "text-start", id: fallbackId });
@@ -753,12 +978,28 @@ export async function runGenieTurn(
           totalTokens: inputTokens + outputTokens,
         };
 
+        if (!assistantText.trim()) {
+          assistantText = BUSY_MESSAGE;
+          activeProvider = "deterministic";
+          activeModelId = "busy-fallback";
+        }
+        writer.write({
+          type: "data-provider",
+          data: {
+            provider: activeProvider,
+            model: activeModelId,
+            fallbackUsed,
+          },
+        });
+
         await saveChatMessage(db, {
           conversationId: conversation.id,
           userId,
           role: "assistant",
           content: assistantText,
           toolCalls: recordedToolCalls.length > 0 ? recordedToolCalls : null,
+          provider: activeProvider,
+          model: activeModelId,
         });
 
         if (

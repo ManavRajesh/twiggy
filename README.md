@@ -106,7 +106,7 @@ To smoke-test MCP against a local production server, run `npm run build`, start 
 BASE_URL=http://127.0.0.1:3000 npm run mcp:smoke
 ```
 
-Run a short eval with `npm run eval -- --limit 3`. The default run covers all 40 intents. Set `LLM_PROVIDER`, provider credentials, and optionally `LLM_FALLBACK_PROVIDER` in `.env`; unset the fallback when results must use a single provider. A chat session can be started with, for example:
+Run a short eval with `npm run eval -- --limit 3`. The default run covers all 40 intents. For a single-provider Gemini run, use `npm run eval -- --provider google --model gemini-3.8-flash --no-fallback`; set `GEMINI_API_KEY` in `.env` first. A chat session can be started with, for example:
 
 ```bash
 npm run chat -- --diet veg --allergens peanut --city Bengaluru --budget 400
@@ -116,20 +116,27 @@ npm run chat -- --diet veg --allergens peanut --city Bengaluru --budget 400
 
 Numbers below are copied from [`evals/results.md`](evals/results.md).
 
-| Model | Success (non-infra) | Success (all 40) | Infra errors | Constraint-violating intents | Avg. tool calls | Avg. input tokens | Latency p50 / p95 |
+| Latest saved run | Success (non-infra) | Success (all 40) | Infra errors | Constraint-violating intents | Avg. tool calls | Avg. input tokens | Latency p50 / p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `google/gemini-3.5-flash-lite` | 26/33 (78.8%) | 26/40 (65%) | 7 | 1 (budget) | 4.61 | 18,087 | 10,951 / 54,409 ms |
+| `deterministic/busy-fallback`, `deterministic/tool-summary` | 21/40 (52.5%) | 21/40 (52.5%) | 0 | 1 (confirmation) | 0.15 | 197 | 492 / 677,857 ms |
 
-The recorded run used 596,876 input tokens and 6,031 output tokens (602,907 total); estimated list price was $0.0621 and actual free-tier cost was $0.00. The exact per-intent results are in `evals/results.md`.
+The latest saved run did **not** complete with a live LLM: the results identify only deterministic fallback providers and report zero input tokens for most intents. Do not treat its success or latency scores as Gemini performance. The exact per-intent details are in `evals/results.md`; a production-model run is still pending quota confirmation.
 
-### Eval failure case study: empty reply
+### Eval failure case study: zero-result empty replies
 
-In a live CLI check, Genie found menu options, then the provider stream hit Groq's 8,000-token/minute limit; a later turn failed with `No output generated`. This was a provider stream/quota failure, not a commerce guardrail decision. The agent already converts stream failures after successful tool calls into a deterministic summary; the chat UI now classifies `No output generated` as an explicit LLM-unavailable banner instead of the generic snag message. The error belongs at the provider/stream and UI boundary: weakening commerce rules or changing MCP schemas would not address it. When all providers fail before tools return data, the CLI still reports an error and does not fabricate a recommendation.
+Intents #10, #31, and #38 ask for Chinese food while declaring a soy allergy. In the failing run, search returned no safe matches, but the model ended its tool loop without user-facing text. The tool result did not make the reasons for zero results clear enough, and nothing guaranteed a final text response after the tool loop.
+
+The fix stays at the Genie/tool-summary boundary: zero-result summaries now explain cuisine, allergen, diet, price, ETA, and spice exclusions; the prompt requires a diagnostic explanation and safe alternative; and an empty stream gets one forced no-tools text attempt followed by a deterministic reply. If no provider can answer before tools return data, Genie streams a clear busy message instead of an empty reply. No commerce guardrail or MCP input/output schema changed.
+
+| Prior saved eval before the fix | 1 tool, 6,769 input / 61 output tokens, fail | 2 tools, 10,529 input / 129 output tokens, fail | 0 tools, 0 / 0 tokens, infra error |
+
+After the fix, a scripted replay of all three exact profiles/cases returned diagnostic text in **3/3** cases (zero empty replies). These are local regression results, not production-model per-intent metrics; the Gemini eval remains pending quota confirmation.
 
 ## Known limitations and next steps
 
 - Rate limits are in-memory and process-local; they are not shared across serverless instances.
-- Free-tier provider quotas can cause 429s, stream failures, and unavailable responses. Configure billing/quotas and monitor provider limits for production use.
+- Gemini free-tier request quotas and Groq's 8,000-token/minute limit can cause 429s or unavailable responses. Fallback calls are capped at 768 output tokens and skipped when the conservative estimated input exceeds 6,000 tokens. Configure billing/quotas and monitor provider limits for production use.
+- Local `o200k_harmony` sizing for a typical first order turn fell from 3,188 tokens (system 847, tools 2,319, history 22) to 1,354 (system 390, tools 942, history 22; the 30-token profile is included in system). This serialized-request estimate is not live provider usage; the fallback's 768-token output cap keeps the estimated request well below Groq's TPM ceiling.
 - Order simulation is lazy: status is computed from elapsed time when requested, not by a background worker. `ORDER_SPEED` divides the default 10s/30s/90s/180s stage boundaries; use a larger value for faster demos.
 - Catalog data contains duplicate dish names and dishes with spice level `0`, despite the documented 1–5 range. Intent 6 names a restaurant that is absent from the catalog.
 

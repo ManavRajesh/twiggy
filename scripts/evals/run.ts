@@ -55,6 +55,7 @@ interface EvalCliArgs {
   model?: string;
   failedOnly: boolean;
   resume: boolean;
+  noFallback: boolean;
   label?: string;
 }
 
@@ -63,6 +64,7 @@ function parseCliArgs(argv: string[]): EvalCliArgs {
     concurrency: 1,
     failedOnly: false,
     resume: false,
+    noFallback: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -85,6 +87,8 @@ function parseCliArgs(argv: string[]): EvalCliArgs {
       result.failedOnly = true;
     } else if (arg === "--resume") {
       result.resume = true;
+    } else if (arg === "--no-fallback") {
+      result.noFallback = true;
     } else if (arg === "--label" && argv[i + 1]) {
       result.label = argv[++i];
     }
@@ -398,6 +402,7 @@ async function runSingleIntentOnce(
         outputTokens: done.usage.outputTokens,
         provider: done.provider,
         model: done.model,
+        fallbackUsed: done.fallbackUsed,
       });
 
       if (!allowAutoReply) {
@@ -543,6 +548,10 @@ function percentile(values: number[], p: number): number {
 
 async function main() {
   const args = parseCliArgs(process.argv.slice(2));
+  if (args.noFallback) {
+    process.env.LLM_FALLBACK_PROVIDER = "";
+    process.env.LLM_FALLBACK_MODEL = "";
+  }
   const llm = resolveLlmConfig(
     args.provider || args.model
       ? { provider: args.provider, model: args.model }

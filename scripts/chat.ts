@@ -170,6 +170,9 @@ async function main() {
       }
 
       const done = await turn.completion;
+      console.log(
+        `  [provider] ${done.provider}/${done.model}${done.fallbackUsed ? " (fallback)" : ""}`,
+      );
       if (done.toolCalls.length > 0) {
         for (const tc of done.toolCalls) {
           console.log(

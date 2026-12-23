@@ -28,6 +28,8 @@ export interface ChatMessageRecord {
   role: "user" | "assistant" | "system" | "tool";
   content: string;
   tool_calls: PersistedToolCall[] | null;
+  provider: string | null;
+  model: string | null;
   created_at: string;
 }
 
@@ -131,6 +133,8 @@ export async function getConversationHistory(
       role: row.role as ChatMessageRecord["role"],
       content: row.content,
       tool_calls: (row.toolCalls as PersistedToolCall[] | null) ?? null,
+      provider: row.provider,
+      model: row.model,
       created_at: row.createdAt.toISOString(),
     })),
   };
@@ -144,6 +148,8 @@ export async function saveChatMessage(
     role: "user" | "assistant" | "system" | "tool";
     content: string;
     toolCalls?: PersistedToolCall[] | null;
+    provider?: string | null;
+    model?: string | null;
     createdAt?: Date;
   },
 ): Promise<ChatMessageRecord> {
@@ -156,6 +162,8 @@ export async function saveChatMessage(
       role: input.role,
       content: input.content,
       toolCalls: input.toolCalls ?? null,
+      provider: input.provider ?? null,
+      model: input.model ?? null,
       createdAt: input.createdAt ?? new Date(),
     })
     .returning();
@@ -176,6 +184,8 @@ export async function saveChatMessage(
     role: row!.role as ChatMessageRecord["role"],
     content: row!.content,
     tool_calls: (row!.toolCalls as PersistedToolCall[] | null) ?? null,
+    provider: row!.provider,
+    model: row!.model,
     created_at: row!.createdAt.toISOString(),
   };
 }

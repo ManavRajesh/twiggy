@@ -619,8 +619,8 @@ describe("commerce core, ETA, cart, orders, lifecycle, and REST/SSE routes", () 
       spiceMax: 3,
     });
 
-    // Prompt v1.0.4 and tool descriptions carry constraint + swap rules
-    expect(GENIE_PROMPT_VERSION).toBe("1.0.4");
+    // Prompt and shared tool descriptions carry constraint + swap rules
+    expect(GENIE_PROMPT_VERSION).toBe("1.0.5");
     expect(searchRestaurantsTool.description).toContain(
       "never put adjectives like spicy/cheap/quick in `query`",
     );
@@ -640,7 +640,7 @@ describe("commerce core, ETA, cart, orders, lifecycle, and REST/SSE routes", () 
       allergens: ["peanut"],
       default_budget: 400,
     });
-    expect(samplePrompt).toContain("spice='spicy'");
+    expect(samplePrompt).toContain("Map spicy to spice='spicy'");
     expect(samplePrompt).toContain("spiceMax = X.spice_level - 1");
 
     // Empty search returns structured diagnostics + available_cuisines_in_city

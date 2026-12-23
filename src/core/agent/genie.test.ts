@@ -45,10 +45,14 @@ type ScriptStep =
   | { type: "tool"; toolName: string; input: Record<string, unknown> }
   | { type: "text"; text: string };
 
-function createScriptedModel(steps: ScriptStep[]) {
+function createScriptedModel(
+  steps: ScriptStep[],
+  onPrompt?: (prompt: unknown, callIndex: number) => void,
+) {
   let callIndex = 0;
   return new MockLanguageModelV4({
-    doStream: async () => {
+    doStream: async ({ prompt }) => {
+      onPrompt?.(prompt, callIndex);
       const step = steps[callIndex++] ?? { type: "text", text: "Done." };
       if (step.type === "tool") {
         return {
@@ -120,7 +124,7 @@ describe("Genie agent backend and code-enforced order gate", () => {
     });
   });
 
-  it("keeps recommendation turns read-only and exposes cart actions on request", () => {
+  it("keeps vague turns read-only and exposes cart actions for concrete anchors", () => {
     const buildTools = (currentUserMessage: string) =>
       buildGenieTools({
         db: ctx.db,
@@ -139,10 +143,18 @@ describe("Genie agent backend and code-enforced order gate", () => {
         now: () => new Date(),
       });
 
-    const recommendationTools = buildTools("Something spicy under ₹300");
-    expect(recommendationTools).toHaveProperty("search_restaurants");
-    expect(recommendationTools).not.toHaveProperty("add_to_cart");
-    expect(recommendationTools).not.toHaveProperty("preview_order");
+    const vagueTools = buildTools("Something nice");
+    expect(vagueTools).toHaveProperty("search_restaurants");
+    expect(vagueTools).not.toHaveProperty("add_to_cart");
+    expect(vagueTools).not.toHaveProperty("preview_order");
+
+    const anchoredTools = buildTools("Something spicy under ₹300");
+    expect(anchoredTools).toHaveProperty("search_restaurants");
+    expect(anchoredTools).toHaveProperty("add_to_cart");
+    expect(anchoredTools).toHaveProperty("preview_order");
+    expect(anchoredTools).not.toHaveProperty("update_cart_item");
+    expect(anchoredTools).not.toHaveProperty("clear_cart");
+    expect(anchoredTools).not.toHaveProperty("cancel_order");
 
     const cartActionTools = buildTools("Add that dosa to my cart");
     expect(cartActionTools).toHaveProperty("add_to_cart");
@@ -188,6 +200,166 @@ describe("Genie agent backend and code-enforced order gate", () => {
     expect(done.result.assistantText).toBe(
       "What dish or cuisine would you like?",
     );
+  });
+
+  it("acts on an anchored order request through preview in the first turn and records provider metadata", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "anchored-order-preview@example.com",
+      password: "password-12345",
+      name: "Anchored Order",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: ["peanut"],
+      default_budget: 400,
+    });
+    const model = createScriptedModel([
+      {
+        type: "tool",
+        toolName: "search_restaurants",
+        input: {
+          maxPrice: 300,
+          maxEtaMinutes: 30,
+          spice: "spicy",
+          veg: true,
+          excludeAllergens: ["peanut"],
+        },
+      },
+      {
+        type: "tool",
+        toolName: "add_to_cart",
+        input: { dish_id: "D2114", qty: 1 },
+      },
+      { type: "tool", toolName: "view_cart", input: {} },
+      {
+        type: "tool",
+        toolName: "preview_order",
+        input: { max_total: 300 },
+      },
+      {
+        type: "text",
+        text: "Mysore Masala Dosa is ₹272 and arrives in 18 minutes. Shall I place this order?",
+      },
+    ]);
+
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "order something spicy under ₹300 that arrives in 30 minutes",
+      model,
+      providerName: "scripted",
+      modelId: "scripted-v1",
+    });
+    const done = await drainTurn(turn);
+
+    expect(done.result.toolCalls.map((call) => call.name)).toEqual([
+      "search_restaurants",
+      "add_to_cart",
+      "view_cart",
+      "preview_order",
+    ]);
+    expect(done.result.toolCalls[0]?.output_summary).toContain("[D2114]");
+    expect(done.result.pendingConfirmationId).toBeTruthy();
+    expect(done.result.assistantText).toContain("Shall I place this order?");
+    expect(done.chunks).toContainEqual(
+      expect.objectContaining({
+        type: "data-provider",
+        data: {
+          provider: "scripted",
+          model: "scripted-v1",
+          fallbackUsed: false,
+        },
+      }),
+    );
+
+    const history = await getConversationHistory(
+      ctx.db,
+      user.user.id,
+      turn.conversationId,
+    );
+    const assistant = history.messages.find((item) => item.role === "assistant");
+    expect(assistant?.provider).toBe("scripted");
+    expect(assistant?.model).toBe("scripted-v1");
+  });
+
+  it("uses the top-ranked result for 'make it two' after a search-only turn", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "search-then-quantity@example.com",
+      password: "password-12345",
+      name: "Search Then Quantity",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: ["peanut"],
+      default_budget: 400,
+    });
+    const searchInput = {
+      maxPrice: 300,
+      maxEtaMinutes: 30,
+      spice: "spicy" as const,
+      veg: true,
+      excludeAllergens: ["peanut"],
+    };
+    const firstTurn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "find something spicy under ₹300 that arrives in 30 minutes",
+      model: createScriptedModel([
+        {
+          type: "tool",
+          toolName: "search_restaurants",
+          input: searchInput,
+        },
+        { type: "text", text: "Top match: Mysore Masala Dosa (Regular)." },
+      ]),
+    });
+    const firstDone = await drainTurn(firstTurn);
+    expect(firstDone.result.toolCalls[0]?.output_summary).toContain("[D2114]");
+
+    const followupModel = createScriptedModel(
+      [
+        { type: "tool", toolName: "view_cart", input: {} },
+        {
+          type: "tool",
+          toolName: "add_to_cart",
+          input: { dish_id: "D2114", qty: 2 },
+        },
+        { type: "tool", toolName: "view_cart", input: {} },
+        {
+          type: "tool",
+          toolName: "preview_order",
+          input: { max_total: 300 },
+        },
+        {
+          type: "text",
+          text: "The two Mysore Masala Dosas are previewed. Please confirm again because the total exceeds your cap.",
+        },
+      ],
+      (prompt) => {
+        const promptText = JSON.stringify(prompt);
+        expect(promptText).toContain("Most recent safe search results");
+        expect(promptText).toContain("D2114");
+      },
+    );
+    const secondTurn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      conversationId: firstTurn.conversationId,
+      message: "make it two",
+      model: followupModel,
+    });
+    const secondDone = await drainTurn(secondTurn);
+
+    expect(secondDone.result.toolCalls.map((call) => call.name)).toEqual([
+      "view_cart",
+      "add_to_cart",
+      "view_cart",
+      "preview_order",
+    ]);
+    expect(secondDone.result.toolCalls[1]?.input).toEqual({
+      dish_id: "D2114",
+      qty: 2,
+    });
+    expect(secondDone.result.pendingRequiresExtra).toBe(true);
+    expect(secondDone.result.assistantText).not.toContain("Which dish");
   });
 
   beforeAll(async () => {
@@ -877,10 +1049,8 @@ describe("Genie agent backend and code-enforced order gate", () => {
       });
       const d2 = await drainTurn(t2);
       expect(d2.result.assistantText.length).toBeGreaterThan(0);
-      expect(d2.result.assistantText).toContain(
-        "I couldn't find matching options in",
-      );
-      expect(d2.result.assistantText).not.toContain("hidden_for_safety");
+      expect(d2.result.assistantText).toContain("I couldn't find a match in");
+      expect(d2.result.assistantText).toContain("excluded by allergens");
     } finally {
       errSpy.mockRestore();
     }
@@ -895,6 +1065,80 @@ describe("Genie agent backend and code-enforced order gate", () => {
         .filter((m) => m.role === "assistant")
         .every((m) => m.content.trim().length > 0),
     ).toBe(true);
+  });
+
+  it.each([
+    { id: 10, city: "Hyderabad" },
+    { id: 31, city: "Bengaluru" },
+    { id: 38, city: "Mumbai" },
+  ])("returns diagnostic text after empty soy-safe search for eval intent #$id", async ({ id, city }) => {
+    const user = await signupUser(ctx.db, {
+      email: `empty-soy-${id}@example.com`,
+      password: "password-12345",
+      name: `Empty Soy ${id}`,
+      city,
+      diet: "veg",
+      allergens: ["soy"],
+    });
+    let streamCalls = 0;
+    let finalTextCalls = 0;
+    const emptyFinalModel = new MockLanguageModelV4({
+      doStream: async () => {
+        if (streamCalls++ === 0) {
+          return {
+            stream: simulateReadableStream({
+              chunks: [
+                {
+                  type: "tool-call" as const,
+                  toolCallId: `empty-soy-${id}`,
+                  toolName: "search_restaurants",
+                  input: JSON.stringify({
+                    cuisine: "Chinese",
+                    veg: true,
+                    excludeAllergens: ["soy"],
+                  }),
+                },
+                {
+                  type: "finish" as const,
+                  finishReason: { unified: "tool-calls" as const, raw: "tool_calls" },
+                  usage: EMPTY_USAGE,
+                },
+              ],
+            }),
+          };
+        }
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              {
+                type: "finish" as const,
+                finishReason: { unified: "stop" as const, raw: "stop" },
+                usage: EMPTY_USAGE,
+              },
+            ],
+          }),
+        };
+      },
+      doGenerate: async () => {
+        finalTextCalls++;
+        throw new Error("Simulated final-text failure");
+      },
+    });
+
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "chinese food, I am allergic to soy",
+      model: emptyFinalModel,
+    });
+    const done = await drainTurn(turn);
+
+    expect(done.result.toolCalls[0]?.output_summary).toContain(
+      "excluded by allergens",
+    );
+    expect(done.result.assistantText).toContain(`I couldn't find a match in ${city}`);
+    expect(done.result.assistantText.trim()).not.toBe("");
+    expect(finalTextCalls).toBe(1);
   });
 
   it("fails over to fallback provider immediately on daily quota error and records provider", async () => {
@@ -937,6 +1181,57 @@ describe("Genie agent backend and code-enforced order gate", () => {
       expect(done.result.model).toBe("llama-3.3-70b-versatile");
       expect(done.result.fallbackUsed).toBe(true);
       expect(done.result.assistantText).toContain("South Indian");
+      expect(done.chunks).toContainEqual(
+        expect.objectContaining({
+          type: "data-provider",
+          data: {
+            provider: "groq",
+            model: "llama-3.3-70b-versatile",
+            fallbackUsed: true,
+          },
+        }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("streams a visible busy reply instead of an empty reply when the provider fails", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "busy-fallback@example.com",
+      password: "password-12345",
+      name: "Busy Fallback",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    const unavailableModel = new MockLanguageModelV4({
+      doStream: async () => {
+        throw new Error("429 RESOURCE_EXHAUSTED: rate limit exceeded");
+      },
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const turn = await runGenieTurn({
+        db: ctx.db,
+        userId: user.user.id,
+        message: "something nice",
+        model: unavailableModel,
+        providerName: "google",
+        modelId: "gemini-test",
+      });
+      const done = await drainTurn(turn);
+      expect(done.result.assistantText).toBe(
+        "The assistant is busy, please try again in a minute.",
+      );
+      expect(done.result.provider).toBe("deterministic");
+      expect(done.result.model).toBe("busy-fallback");
+      expect(done.chunks).toContainEqual(
+        expect.objectContaining({
+          type: "text-delta",
+          delta: "The assistant is busy, please try again in a minute.",
+        }),
+      );
     } finally {
       warnSpy.mockRestore();
     }

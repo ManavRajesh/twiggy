@@ -218,6 +218,33 @@ function formatDiagnosticsSummary(diag?: {
   return ` Diagnostics: ${parts.join(", ")}.`;
 }
 
+const GENIE_TOOL_DESCRIPTIONS: Record<string, string> = {
+  search_restaurants:
+    "Search safe restaurants and dishes in the profile city. Put dish/cuisine in query; use filters for price, spice, ETA, and diet.",
+  get_menu:
+    "Get a restaurant's safe menu by restaurant_id, with dish IDs, price, spice, allergens, and ETA.",
+  add_to_cart:
+    "Add a safe dish by dish_id and qty (1-20).",
+  update_cart_item:
+    "Set an existing cart item's absolute quantity (0-20); zero removes it.",
+  clear_cart:
+    "Empty the active cart.",
+  view_cart:
+    "Read cart items, subtotal, and ETA.",
+  preview_order:
+    "Validate the cart and budget; pass max_total for a stated cap. Returns the preview and confirmation_id; do not place yet.",
+  place_order:
+    "Place using a preview confirmation_id only after the user's explicit yes in a later turn; extra confirmation needs a second yes.",
+  track_order:
+    "Get the status and remaining ETA for an owned order_id.",
+  cancel_order:
+    "Cancel an owned order_id when its status allows cancellation.",
+};
+
+export function getGenieToolDescription(name: string): string {
+  return GENIE_TOOL_DESCRIPTIONS[name] ?? "Run the requested Twiggy commerce action.";
+}
+
 const addToCartInputSchema = z
   .object({
     dish_id: z.string().trim().min(1),
