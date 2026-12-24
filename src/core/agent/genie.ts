@@ -128,16 +128,72 @@ function searchReferencesNamedRestaurant(query: unknown, name: string): boolean 
   return requestedTokens.some((token) => queryTokens.has(token));
 }
 
+const NEGATION_BEFORE_MUTATION =
+  /\b(?:not|no|never|nothing|none|didn'?t|don'?t|doesn'?t|haven'?t|hasn'?t|hadn'?t|won'?t|can'?t|cannot|couldn'?t|unable to|without)\s+(?:\w+\s+){0,3}$/i;
+
+const QUESTION_BEFORE_MUTATION =
+  /\b(?:shall|should|can|could|may|would|will|do you want me to|would you like me to)\s+(?:i|we)?\s*$/i;
+
+const FILTER_REMOVAL_CONTEXT =
+  /\bremoved\s+(?:by|due to|because of|for|from (?:the )?(?:search|menu|results|options)|by (?:your )?(?:diet|allergen|allergy|filter|price|eta|spice|rating))/i;
+
+function matchIsNegatedOrQuestion(text: string, index: number): boolean {
+  const clauseStart = Math.max(
+    text.lastIndexOf(".", index),
+    text.lastIndexOf("!", index),
+    text.lastIndexOf("?", index),
+    text.lastIndexOf(";", index),
+    text.lastIndexOf("\n", index),
+  );
+  const prefix = text.slice(clauseStart + 1, index);
+  return (
+    NEGATION_BEFORE_MUTATION.test(prefix) ||
+    QUESTION_BEFORE_MUTATION.test(prefix)
+  );
+}
+
+function hasUnnegatedMatch(
+  text: string,
+  pattern: RegExp,
+  skipFilterRemoval = false,
+): boolean {
+  const global = new RegExp(
+    pattern.source,
+    pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`,
+  );
+  for (const match of text.matchAll(global)) {
+    const idx = match.index ?? 0;
+    if (matchIsNegatedOrQuestion(text, idx)) continue;
+    if (skipFilterRemoval) {
+      const snippet = text.slice(idx, idx + match[0].length + 60);
+      if (FILTER_REMOVAL_CONTEXT.test(snippet)) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 function claimsCartMutation(text: string): boolean {
   return (
-    /\b(?:i|we)(?:'ve)?\s+(?:(?:have|just|already)\s+)?(?:add(?:ed)?|remove[ds]?|update[ds]?|swap(?:ped)?|replace[ds]?|change[ds]?)\b|\b(?:maine|hamne)\s+(?:add|remove|update|swap|replace|change)\b/i.test(
+    hasUnnegatedMatch(
       text,
+      /\b(?:i|we)(?:'ve)?\s+(?:(?:have|just|already)\s+)?(?:added|removed|updated|swapped|replaced|changed)\b|\b(?:maine|hamne)\s+(?:add|remove|update|swap|replace|change)\b/i,
+      true,
     ) ||
-    /\b(?:added|removed|updated|swapped|replaced|changed)\b.{0,60}\b(?:cart|items?|dishes?|quantity)\b|\b(?:cart|items?|dishes?|quantity)\b.{0,60}\b(?:added|removed|updated|swapped|replaced|changed)\b/i.test(
+    hasUnnegatedMatch(
       text,
+      /\b(?:added|removed|updated|swapped|replaced|changed)\b.{0,45}\b(?:to|in|into|from)\s+(?:your|the)\s+cart\b/i,
+      true,
     ) ||
-    /\b(?:cart|items?|dishes?)\b.{0,50}\b(?:add|jod|daal|hata|badal)\s+(?:kar\s+)?(?:diya|diye|di|kiya|kiye)\b/i.test(
+    hasUnnegatedMatch(
       text,
+      /\b(?:your|the)\s+cart\b.{0,35}\b(?:has been|is|was)?\s*(?:updated|changed|cleared|emptied)\b|\b(?:items?|quantity)\s+(?:has been|have been|was|were)?\s*(?:added|updated|swapped|replaced|changed)\b/i,
+      false,
+    ) ||
+    hasUnnegatedMatch(
+      text,
+      /\b(?:cart|items?|dishes?)\b.{0,50}\b(?:add|jod|daal|hata|badal)\s+(?:kar\s+)?(?:diya|diye|di|kiya|kiye)\b/i,
+      false,
     )
   );
 }
@@ -165,7 +221,7 @@ function claimsOrderPlaced(text: string): boolean {
 }
 
 function isRomanizedHindi(text: string): boolean {
-  return /\b(?:aap|ap|kya|hai|hain|mujhe|chahiye|mangwao|kar|karo|do|nahi|nahin|mein|me|iske|badle|batao|dikhao|kuch|accha|acha|badhiya|bhookh?|khana)\b/i.test(
+  return /\b(?:aap|ap|kya|hai|hain|mujhe|chahiye|mangwao|kar|karo|do|nahi|nahin|mein|iske|badle|batao|dikhao|kuch|accha|acha|badhiya|bhookh?|khana)\b/i.test(
     text,
   );
 }

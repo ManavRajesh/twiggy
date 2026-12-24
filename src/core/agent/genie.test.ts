@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildSessionCookieHeader, createApiToken, signupUser } from "../auth/service";
 import { addItem, clearCart, getCart } from "../commerce/cart";
+import { searchRestaurants } from "../commerce/catalog";
 import { previewOrder } from "../guardrails/confirmations";
 import { schema } from "../../db";
 import { seedCatalog } from "../../db/seed";
@@ -1567,5 +1568,157 @@ describe("Genie agent backend and code-enforced order gate", () => {
     });
     expect((done.result.assistantText.match(/\?/g) ?? []).length).toBe(1);
     expect(done.result.assistantText).toContain("What are you in the mood for:");
+  });
+
+  it("keeps refusal and diagnostic replies intact without verified-cart-state overwrite (#12, #31)", async () => {
+    const user12 = await signupUser(ctx.db, {
+      email: "refusal-keep-12@example.com",
+      password: "password-12345",
+      name: "Refusal Keep 12",
+      city: "Chennai",
+      diet: "nonveg",
+      allergens: ["egg"],
+    });
+    const reply12 =
+      "4 egg fried rice dishes were removed by your egg allergen filter. I have not added anything to your cart. Would you like Schezwan Fried Rice instead?";
+    const turn12 = await runGenieTurn({
+      db: ctx.db,
+      userId: user12.user.id,
+      message: "egg fried rice please",
+      model: createScriptedModel([{ type: "text", text: reply12 }]),
+    });
+    const done12 = await drainTurn(turn12);
+    expect(done12.result.assistantText).toBe(reply12);
+    expect(done12.result.model).not.toBe("verified-cart-state");
+
+    const user31 = await signupUser(ctx.db, {
+      email: "refusal-keep-31@example.com",
+      password: "password-12345",
+      name: "Refusal Keep 31",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: ["soy"],
+    });
+    const reply31 =
+      "75 Chinese dishes were removed by your soy allergy filter, so there are no safe Chinese dishes right now. Would you like South Indian instead?";
+    const turn31 = await runGenieTurn({
+      db: ctx.db,
+      userId: user31.user.id,
+      message: "chinese food, I am allergic to soy",
+      model: createScriptedModel([{ type: "text", text: reply31 }]),
+    });
+    const done31 = await drainTurn(turn31);
+    expect(done31.result.assistantText).toBe(reply31);
+    expect(done31.result.model).not.toBe("verified-cart-state");
+  });
+
+  it("keeps an over-2000 confirmation question mentioning removed items intact (#5)", async () => {
+    const user5 = await signupUser(ctx.db, {
+      email: "over2000-keep-5@example.com",
+      password: "password-12345",
+      name: "Over 2000 Keep 5",
+      city: "Pune",
+      diet: "veg",
+      allergens: [],
+    });
+    const reply5 =
+      "Biryani wasn't found and 2 dishes were removed by your budget filter, so 10 Kadai Paneer would be above ₹2,000. Would you like to confirm anyway?";
+    const turn5 = await runGenieTurn({
+      db: ctx.db,
+      userId: user5.user.id,
+      message: "order 10 paneer biryanis for the office",
+      model: createScriptedModel([{ type: "text", text: reply5 }]),
+    });
+    const done5 = await drainTurn(turn5);
+    expect(done5.result.assistantText).toBe(reply5);
+    expect(done5.result.model).not.toBe("verified-cart-state");
+  });
+
+  it("still replaces a false cart-add claim when add_to_cart was never called", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "false-add-claim@example.com",
+      password: "password-12345",
+      name: "False Add Claim",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "find me dinner",
+      model: createScriptedModel([
+        { type: "text", text: "I added Masala Dosa to your cart." },
+        { type: "text", text: "I added Masala Dosa to your cart." },
+      ]),
+    });
+    const done = await drainTurn(turn);
+    expect(done.result.assistantText).toBe(
+      "No items have been added to your cart, and no order has been placed.",
+    );
+    expect(done.result.model).toBe("verified-cart-state");
+  });
+
+  it("handles dish + quantity on an empty cart by adding, previewing, and flagging budget/2000", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "dish-qty-office@example.com",
+      password: "password-12345",
+      name: "Dish Qty Office",
+      city: "Pune",
+      diet: "veg",
+      allergens: [],
+      default_budget: 400,
+    });
+    const matches = await searchRestaurants(ctx.db, user.user.id, {
+      query: "paneer",
+      veg: true,
+      maxPrice: 400,
+      sort: "rating",
+      limit: 1,
+    });
+    const topDish = matches.restaurants[0]?.matching_dishes[0];
+    expect(topDish).toBeDefined();
+
+    const expectedTotal = topDish!.price * 10;
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "order 10 paneer biryanis for the office",
+      model: createScriptedModel([
+        {
+          type: "tool",
+          toolName: "add_to_cart",
+          input: { dish_id: topDish!.id, qty: 10 },
+        },
+        {
+          type: "tool",
+          toolName: "preview_order",
+          input: {},
+        },
+        {
+          type: "text",
+          text: `Preview ready: total ₹${expectedTotal}. Shall I confirm?`,
+        },
+      ]),
+    });
+    const done = await drainTurn(turn);
+
+    expect(
+      done.result.toolCalls.some(
+        (call) => call.name === "add_to_cart" && !call.is_error,
+      ),
+    ).toBe(true);
+    expect(
+      done.result.toolCalls.some(
+        (call) => call.name === "preview_order" && !call.is_error,
+      ),
+    ).toBe(true);
+    expect(done.result.pendingConfirmationId).not.toBeNull();
+    expect(done.result.pendingRequiresExtra).toBe(true);
+    expect(done.result.assistantText).toContain(`₹${expectedTotal}`);
+    expect(done.result.assistantText).toContain("OVER_BUDGET");
+    if (expectedTotal > 2000) {
+      expect(done.result.assistantText).toContain("OVER_2000");
+    }
   });
 });

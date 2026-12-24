@@ -684,7 +684,7 @@ describe("commerce core, ETA, cart, orders, lifecycle, and REST/SSE routes", () 
     });
 
     // Prompt and shared tool descriptions carry constraint + swap rules
-    expect(GENIE_PROMPT_VERSION).toBe("1.0.7");
+    expect(GENIE_PROMPT_VERSION).toBe("1.0.8");
     expect(searchRestaurantsTool.description).toContain(
       "never put spicy/cheap/quick in `query`",
     );
