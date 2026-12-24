@@ -11,9 +11,20 @@ export interface ResolvedLlmConfig {
   apiKey: string;
 }
 
+export class LlmProviderRequestError extends Error {
+  readonly cause: unknown;
+
+  constructor(cause: unknown) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    super(`LLM provider request failed: ${message}`);
+    this.name = "LlmProviderRequestError";
+    this.cause = cause;
+  }
+}
+
 const DEFAULT_MODELS: Record<LlmProviderName, string> = {
   google: "gemini-3.8-flash",
-  groq: "openai/gpt-oss-20b",
+  groq: "openai/gpt-oss-120b",
 };
 
 const RETRY_STATUS_CODES = new Set([500, 502, 503, 504]);
@@ -193,8 +204,11 @@ export function resolveFallbackLlmConfig(
   return { provider, modelId, apiKey };
 }
 
-export function createLanguageModel(config: ResolvedLlmConfig): LanguageModel {
-  const retryingFetch = createRetryingFetch();
+export function createLanguageModel(
+  config: ResolvedLlmConfig,
+  baseFetch: typeof fetch = fetch,
+): LanguageModel {
+  const retryingFetch = createRetryingFetch(baseFetch);
 
   if (config.provider === "google") {
     const google = createGoogleGenerativeAI({

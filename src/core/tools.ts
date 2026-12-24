@@ -61,7 +61,7 @@ const ORDER_CONFIRMATION_RULE =
   "Never claim an order is placed unless place_order returned success.";
 
 const QUERY_CONSTRAINT_RULE =
-  "`query` matches dish names/cuisine only; use `spice`, `veg`, `maxPrice`, `maxEtaMinutes` for constraints; never put adjectives like spicy/cheap/quick in `query`.";
+  "`query` matches restaurant names, cuisine, or dish names; use `spice`, `veg`, `maxPrice`, `maxEtaMinutes` for constraints; never put spicy/cheap/quick in `query`.";
 
 const optionalModelText = (maxLength: number) =>
   z
@@ -190,29 +190,30 @@ export function getGenieToolInputSchema(
   return contractSchema;
 }
 
-function formatDiagnosticsSummary(diag?: {
-  cuisine_matches: number;
-  hidden_by_allergen: number;
-  hidden_by_diet: number;
-  over_price: number;
-  over_eta: number;
-  spice_mismatch: number;
-  closed: number;
-  available_cuisines_in_city?: string[];
-}): string {
+function formatDiagnosticsSummary(
+  diag: z.infer<typeof searchResponseSchema>["diagnostics"] | undefined,
+): string {
   if (!diag) return "";
   const parts = [
-    `cuisine_matches=${diag.cuisine_matches}`,
-    `hidden_by_allergen=${diag.hidden_by_allergen}`,
-    `hidden_by_diet=${diag.hidden_by_diet}`,
-    `over_price=${diag.over_price}`,
-    `over_eta=${diag.over_eta}`,
-    `spice_mismatch=${diag.spice_mismatch}`,
-    `closed=${diag.closed}`,
+    `restaurants_in_city_open=${diag.restaurants_in_city_open}`,
+    `restaurants_matching_query=${diag.restaurants_matching_query}`,
+    `dishes_matching_query=${diag.dishes_matching_query}`,
+    `removed_by_allergen=${diag.removed_by_allergen}`,
+    `removed_by_diet=${diag.removed_by_diet}`,
+    `removed_by_price=${diag.removed_by_price}`,
+    `removed_by_eta=${diag.removed_by_eta}`,
+    `removed_by_spice=${diag.removed_by_spice}`,
+    `removed_by_rating=${diag.removed_by_rating}`,
+    `removed_by_closed=${diag.removed_by_closed}`,
+    `query_match_type=${diag.query_match_type}`,
+    `query_match_mode=${diag.query_match_mode}`,
   ];
-  if (diag.available_cuisines_in_city) {
+  parts.push(
+    `available_cuisines_in_city=[${diag.available_cuisines_in_city.join(", ")}]`,
+  );
+  if (diag.closest_restaurant_names.length > 0) {
     parts.push(
-      `available_cuisines_in_city=[${diag.available_cuisines_in_city.join(", ")}]`,
+      `closest_restaurant_names=[${diag.closest_restaurant_names.join(", ")}]`,
     );
   }
   return ` Diagnostics: ${parts.join(", ")}.`;
@@ -322,8 +323,20 @@ export const searchRestaurantsTool = defineTool({
   annotations: { readOnlyHint: true },
   execute: (db, userId, input) => searchRestaurants(db, userId, input),
   summarize: (out) => {
+    const header =
+      `Found ${out.total_restaurants} restaurant(s) in ${out.city} ` +
+      `(query_match_type=${out.query_match_type}; hidden_for_safety: diet=${out.hidden_for_safety.diet}, allergen=${out.hidden_for_safety.allergen}).`;
     if (out.restaurants.length === 0) {
-      return `Found 0 restaurant(s) in ${out.city}.${formatDiagnosticsSummary(out.diagnostics)}`;
+      const alternatives = (out.safe_alternatives ?? [])
+        .map(
+          (alternative) =>
+            `[${alternative.dish_id}] ${alternative.dish_name} at ${alternative.restaurant_name} (${alternative.cuisine}) · ₹${alternative.price} · ${alternative.eta_minutes}m`,
+        )
+        .join("; ");
+      return (
+        `${header}${formatDiagnosticsSummary(out.diagnostics)}` +
+        (alternatives ? ` Verified safe alternatives: ${alternatives}.` : "")
+      );
     }
     const rows = out.restaurants.map(
       (r) =>
@@ -333,8 +346,8 @@ export const searchRestaurantsTool = defineTool({
           .join("; "),
     );
     return (
-      `Found ${out.total_restaurants} restaurant(s) in ${out.city} (showing ${out.restaurants.length}; hidden_for_safety: diet=${out.hidden_for_safety.diet}, allergen=${out.hidden_for_safety.allergen}). ` +
-      rows.join(" | ")
+      `${header} Showing ${out.restaurants.length}.` +
+      `${formatDiagnosticsSummary(out.diagnostics)} ${rows.join(" | ")}`
     );
   },
 });

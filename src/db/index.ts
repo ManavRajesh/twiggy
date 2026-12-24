@@ -24,6 +24,14 @@ export function getDb(): TwiggyDb {
   return cachedDb;
 }
 
+export function getNeonDb(): NeonDatabase<typeof schema> {
+  getDb();
+  if (!cachedDb) {
+    throw new Error("Database pool was not initialized");
+  }
+  return cachedDb;
+}
+
 export async function closeDb(): Promise<void> {
   if (cachedPool) {
     await cachedPool.end();

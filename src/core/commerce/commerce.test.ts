@@ -257,6 +257,70 @@ describe("commerce core, ETA, cart, orders, lifecycle, and REST/SSE routes", () 
     );
   });
 
+  it("matches free-text tokens before filters and returns only verified safe alternatives", async () => {
+    const namedRestaurantSearch = await searchRestaurants(ctx.db, aliceId, {
+      query: "Spice House 7",
+      limit: 100,
+    });
+    expect(namedRestaurantSearch.query_match_type).toBe(
+      "restaurant_name_partial",
+    );
+    expect(namedRestaurantSearch.diagnostics.closest_restaurant_names).toContain(
+      "Spice Kitchen 79",
+    );
+    expect(
+      namedRestaurantSearch.restaurants.some(
+        (restaurant) => restaurant.id === "R079",
+      ),
+    ).toBe(true);
+
+    const tokenSearch = await searchRestaurants(ctx.db, aliceId, {
+      query: "veg mysore masala",
+      limit: 100,
+    });
+    expect(tokenSearch.query_match_type).toBe("dish");
+    expect(tokenSearch.restaurants.flatMap((r) => r.matching_dishes)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "D0001", veg_type: "veg" }),
+      ]),
+    );
+    expect(tokenSearch.diagnostics.dishes_matching_query).toBeGreaterThan(0);
+    expect(
+      tokenSearch.restaurants
+        .flatMap((restaurant) => restaurant.matching_dishes)
+        .every((dish) => dish.veg_type === "veg"),
+    ).toBe(true);
+
+    const emptySearch = await searchRestaurants(ctx.db, aliceId, {
+      query: "zzqx rareword",
+      maxPrice: 1000,
+      maxEtaMinutes: 90,
+      limit: 20,
+    });
+    expect(emptySearch.restaurants).toHaveLength(0);
+    expect(emptySearch.safe_alternatives?.length).toBeGreaterThan(0);
+    expect(emptySearch.safe_alternatives?.length).toBeLessThanOrEqual(3);
+    for (const alternative of emptySearch.safe_alternatives ?? []) {
+      expect(alternative.price).toBeLessThanOrEqual(1000);
+      expect(alternative.eta_minutes).toBeLessThanOrEqual(90);
+      const restaurant = await ctx.db
+        .select()
+        .from(schema.restaurants)
+        .where(eq(schema.restaurants.id, alternative.restaurant_id))
+        .then((rows) => rows[0]);
+      const dish = await ctx.db
+        .select()
+        .from(schema.dishes)
+        .where(eq(schema.dishes.id, alternative.dish_id))
+        .then((rows) => rows[0]);
+      expect(restaurant?.isOpen).toBe(true);
+      expect(dish?.vegType).toBe("veg");
+      expect(dish?.allergens).not.toContain("peanut");
+    }
+    expect(emptySearch.diagnostics.query_match_type).toBe("none");
+    expect(emptySearch.diagnostics.restaurants_in_city_open).toBeGreaterThan(0);
+  });
+
   it("enforces cart restaurant mismatch, closed restaurant guard, qty bounds, and totals/ETA", async () => {
     await clearCart(ctx.db, aliceId);
 
@@ -620,12 +684,12 @@ describe("commerce core, ETA, cart, orders, lifecycle, and REST/SSE routes", () 
     });
 
     // Prompt and shared tool descriptions carry constraint + swap rules
-    expect(GENIE_PROMPT_VERSION).toBe("1.0.5");
+    expect(GENIE_PROMPT_VERSION).toBe("1.0.7");
     expect(searchRestaurantsTool.description).toContain(
-      "never put adjectives like spicy/cheap/quick in `query`",
+      "never put spicy/cheap/quick in `query`",
     );
     expect(getMenuTool.description).toContain(
-      "never put adjectives like spicy/cheap/quick in `query`",
+      "never put spicy/cheap/quick in `query`",
     );
     expect(updateCartItemTool.description).toContain(
       "call add_to_cart for the replacement FIRST",
@@ -642,6 +706,12 @@ describe("commerce core, ETA, cart, orders, lifecycle, and REST/SSE routes", () 
     });
     expect(samplePrompt).toContain("Map spicy to spice='spicy'");
     expect(samplePrompt).toContain("spiceMax = X.spice_level - 1");
+    expect(samplePrompt.indexOf("Reply in the language")).toBeLessThan(
+      samplePrompt.indexOf("If there is no concrete dish"),
+    );
+    expect(samplePrompt).toContain(
+      "For an empty cart and 'make it two', ask exactly: 'Which dish would you like two of?'",
+    );
 
     // Empty search returns structured diagnostics + available_cuisines_in_city
     const hyderabadUser = await signupUser(ctx.db, {
@@ -662,12 +732,14 @@ describe("commerce core, ETA, cart, orders, lifecycle, and REST/SSE routes", () 
     const zeroDiag = (
       zeroSearch.structuredContent as {
         diagnostics?: {
-          cuisine_matches: number;
-          available_cuisines_in_city?: string[];
+          restaurants_matching_query: number;
+          available_cuisines_in_city: string[];
+          query_match_type: string;
         };
       }
     ).diagnostics;
-    expect(zeroDiag?.cuisine_matches).toBe(0);
+    expect(zeroDiag?.restaurants_matching_query).toBe(0);
+    expect(zeroDiag?.query_match_type).toBe("none");
     expect(zeroDiag?.available_cuisines_in_city).toEqual([
       "Biryani",
       "Healthy",

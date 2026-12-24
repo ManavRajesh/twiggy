@@ -41,6 +41,7 @@ describe("health endpoint", () => {
         status: "ok",
         build: { commitSha: "test-commit" },
         db: "reachable",
+        schema: { migrationsApplied: 4, upToDate: true },
         catalog: { restaurants: 120, dishes: 3000 },
         llm: { configuredProviders: ["google"] },
       });

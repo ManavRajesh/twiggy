@@ -13,9 +13,10 @@
     "check": "npm run lint && npm run typecheck && npm test",
     "test:watch": "vitest",
     "db:generate": "drizzle-kit generate",
-    "db:push": "drizzle-kit push",
+    "db:migrate": "tsx scripts/db-migrate.ts",
     "db:seed": "tsx src/db/seed.ts",
     "mcp:smoke": "tsx scripts/mcp-smoke.ts",
+    "search:audit": "tsx scripts/search-audit.ts",
     "chat": "tsx scripts/chat.ts",
     "eval": "tsx scripts/evals/run.ts"
   },

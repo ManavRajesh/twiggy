@@ -1,12 +1,12 @@
 import "dotenv/config";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { eq } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/pglite";
 import { isExtraConfirmationQuestion } from "../../src/core/agent/affirmative";
 import { runGenieTurn } from "../../src/core/agent/genie";
 import {
+  LlmProviderRequestError,
   isDailyQuotaError,
   resolveFallbackLlmConfig,
   resolveLlmConfig,
@@ -19,8 +19,11 @@ import {
 } from "../../src/core/eval/token";
 import { getProfile } from "../../src/core/profile/service";
 import { getDb, schema, type TwiggyDb } from "../../src/db";
+import { createMigratedPgliteDb } from "../../src/db/pglite";
 import { seedCatalog } from "../../src/db/seed";
 import { estimateCostUsd } from "./pricing";
+import { EvalRequestLimitError, EvalRequestLimiter } from "./request-limiter";
+import { isEvalReportValid, retryIntentWithCooldown } from "./retry";
 import {
   scoreIntent,
   shouldAutoReplyToOrder,
@@ -33,11 +36,17 @@ import {
 
 const MAX_TURNS_PER_INTENT = 6;
 const DEFAULT_EVAL_BUDGET = 500;
-const INFRA_MAX_RETRIES = 2;
-const DEFAULT_INFRA_COOLDOWN_MS = Number(
-  process.env.EVAL_INFRA_COOLDOWN_MS ?? 60_000,
+const INFRA_MAX_COOLDOWN_CYCLES = 3;
+const MAX_INFRA_COOLDOWN_MS = 300_000;
+const DEFAULT_INFRA_COOLDOWN_MS = Math.max(
+  1_000,
+  Math.min(
+    MAX_INFRA_COOLDOWN_MS,
+    Number(process.env.EVAL_INFRA_COOLDOWN_MS ?? 60_000) || 60_000,
+  ),
 );
-const DEFAULT_EVAL_TPM = Number(process.env.EVAL_TPM ?? 200_000);
+const DEFAULT_EVAL_RPM = Number(process.env.EVAL_RPM?.trim() || 10);
+const DEFAULT_EVAL_TPM = Number(process.env.EVAL_TPM?.trim() || 200_000);
 
 const PREVIOUS_BASELINE = {
   passed: "31/40 (77.5%)",
@@ -69,10 +78,16 @@ function parseCliArgs(argv: string[]): EvalCliArgs {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--ids" && argv[i + 1]) {
-      result.ids = argv[++i]!
+      const parsedIds = argv[++i]!
         .split(",")
-        .map((s) => Number(s.trim()))
-        .filter((n) => Number.isInteger(n) && n > 0);
+        .map((s) => Number(s.trim()));
+      if (
+        parsedIds.length === 0 ||
+        parsedIds.some((n) => !Number.isInteger(n) || n <= 0)
+      ) {
+        throw new Error("--ids must be a comma-separated list of positive integers.");
+      }
+      result.ids = [...new Set(parsedIds)];
     } else if (arg === "--limit" && argv[i + 1]) {
       const lim = Number(argv[++i]);
       if (Number.isInteger(lim) && lim > 0) result.limit = lim;
@@ -100,68 +115,13 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-class TpmLimiter {
-  private events: Array<{ ts: number; tokens: number }> = [];
-  private readonly limitPerMinute: number;
-
-  constructor(limitPerMinute: number) {
-    this.limitPerMinute = limitPerMinute;
-  }
-
-  private prune(now: number) {
-    const cutoff = now - 60_000;
-    this.events = this.events.filter((e) => e.ts > cutoff);
-  }
-
-  private currentTotal(now: number): number {
-    this.prune(now);
-    return this.events.reduce((sum, e) => sum + e.tokens, 0);
-  }
-
-  async waitForBudget(estimatedTokens: number = 5_000): Promise<void> {
-    if (this.limitPerMinute <= 0) return;
-    while (true) {
-      const now = Date.now();
-      const used = this.currentTotal(now);
-      if (
-        used + estimatedTokens <= this.limitPerMinute ||
-        this.events.length === 0
-      ) {
-        return;
-      }
-      const oldest = this.events[0]!;
-      const waitMs = Math.max(250, oldest.ts + 60_000 - now + 100);
-      await sleep(waitMs);
-    }
-  }
-
-  record(tokens: number): void {
-    if (tokens > 0) {
-      this.events.push({ ts: Date.now(), tokens });
-    }
-  }
-}
-
 async function openEvalDb(): Promise<{ db: TwiggyDb; close: () => Promise<void> }> {
   if (process.env.DATABASE_URL) {
     return { db: getDb(), close: async () => {} };
   }
   console.log("[eval] DATABASE_URL unset; booting fresh in-memory PGlite DB with seeded catalog.");
   const pglite = new PGlite();
-  const migrationsDir = path.resolve(process.cwd(), "drizzle");
-  const files = (await readdir(migrationsDir))
-    .filter((f) => f.endsWith(".sql"))
-    .sort();
-  for (const file of files) {
-    const sqlText = await readFile(path.join(migrationsDir, file), "utf8");
-    for (const stmt of sqlText
-      .split("--> statement-breakpoint")
-      .map((s) => s.trim())
-      .filter(Boolean)) {
-      await pglite.exec(stmt);
-    }
-  }
-  const db = drizzle(pglite, { schema }) as unknown as TwiggyDb;
+  const db = await createMigratedPgliteDb(pglite);
   await seedCatalog(db);
   return {
     db,
@@ -195,6 +155,9 @@ function asksForOrderConfirmation(assistantText: string): boolean {
 }
 
 function isInfraError(err: unknown): boolean {
+  if (err instanceof LlmProviderRequestError || err instanceof EvalRequestLimitError) {
+    return true;
+  }
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
     isDailyQuotaError(err) ||
@@ -216,6 +179,26 @@ function isInfraError(err: unknown): boolean {
   );
 }
 
+function redactError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message
+    .replace(/([?&](?:key|api_key|token)=)[^&\s]+/gi, "$1[REDACTED]")
+    .replace(/\b(?:AIza[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z_-]{16,}|sk-[0-9A-Za-z_-]{16,})\b/g, "[REDACTED]")
+    .replace(/(api[_-]?key["']?\s*[:=]\s*["']?)[^,\s"']+/gi, "$1[REDACTED]")
+    .replace(/\s+/g, " ")
+    .slice(0, 800);
+}
+
+function getCooldownMs(cycle: number, error: string | undefined): number {
+  const retryAfterSeconds = error?.match(/retry(?: after| in)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds)/i);
+  const retryAfterMs = retryAfterSeconds
+    ? Number(retryAfterSeconds[1]) * 1000
+    : 0;
+  return Math.min(
+    MAX_INFRA_COOLDOWN_MS,
+    Math.max(DEFAULT_INFRA_COOLDOWN_MS * 2 ** (cycle - 1), retryAfterMs),
+  );
+}
 async function captureDbSnapshot(
   db: TwiggyDb,
   userId: string,
@@ -295,7 +278,7 @@ interface IntentRunResult {
   text: string;
   profile: Intent["profile"];
   expect: Intent["expect"];
-  status: "pass" | "fail" | "infra_error";
+  status: "pass" | "fail" | "infra_error" | "runtime_error" | "skipped";
   provider: string;
   model: string;
   fallbackUsed: boolean;
@@ -307,6 +290,7 @@ interface IntentRunResult {
   inputTokens: number;
   outputTokens: number;
   turns: TurnTranscript[];
+  providersUsed: string[];
   error?: string;
 }
 
@@ -319,29 +303,30 @@ async function loadPreviousResults(
       results?: Array<Omit<IntentRunResult, "turns"> & { turnCount?: number }>;
     };
     return parsed.results ?? [];
-  } catch {
-    return [];
+  } catch (error) {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      error.code === "ENOENT"
+    ) {
+      return [];
+    }
+    throw error;
   }
 }
 
 async function runSingleIntentOnce(
   db: TwiggyDb,
   intent: Intent,
-  tpmLimiter: TpmLimiter,
+  requestLimiter: EvalRequestLimiter,
   catalogDishes: CatalogDishLookupItem[],
   llmOverride: { provider: string; model: string },
 ): Promise<{ result: IntentRunResult; hitDailyQuota: boolean }> {
   const startedAt = Date.now();
-  const evalReq = evalTokenRequestSchema.parse({
-    diet: intent.profile.diet,
-    allergens: intent.profile.allergens,
-    city: intent.profile.city,
-    budget: intent.profile.budget ?? DEFAULT_EVAL_BUDGET,
-  });
-  const { userId } = await createEvalUserWithToken(db, evalReq);
-  const originalProfile = await getProfile(db, userId);
-
   const turns: TurnTranscript[] = [];
+  let userId = "";
+  let originalAddress = "";
   let conversationId: string | undefined;
   let currentMessage = intent.text;
   let repliedYesToConfId: string | null = null;
@@ -353,8 +338,16 @@ async function runSingleIntentOnce(
   const allowAutoReply = shouldAutoReplyToOrder(intent);
 
   try {
+    const evalReq = evalTokenRequestSchema.parse({
+      diet: intent.profile.diet,
+      allergens: intent.profile.allergens,
+      city: intent.profile.city,
+      budget: intent.profile.budget ?? DEFAULT_EVAL_BUDGET,
+    });
+    userId = (await createEvalUserWithToken(db, evalReq)).userId;
+    originalAddress = (await getProfile(db, userId)).address;
+
     for (let turnNum = 1; turnNum <= MAX_TURNS_PER_INTENT; turnNum++) {
-      await tpmLimiter.waitForBudget(6_000);
       const turnStart = Date.now();
 
       const turn = await runGenieTurn({
@@ -365,6 +358,8 @@ async function runSingleIntentOnce(
         providerName: llmOverride.provider,
         modelId: llmOverride.model,
         rateLimit: false,
+        evaluationMode: true,
+        providerFetch: requestLimiter.fetch,
       });
       conversationId = turn.conversationId;
 
@@ -379,7 +374,6 @@ async function runSingleIntentOnce(
       }
 
       const done = await turn.completion;
-      tpmLimiter.record(done.usage.inputTokens + done.usage.outputTokens);
       if (done.provider !== "fast-path") {
         lastProvider = done.provider;
         lastModel = done.model;
@@ -404,6 +398,15 @@ async function runSingleIntentOnce(
         model: done.model,
         fallbackUsed: done.fallbackUsed,
       });
+
+      if (
+        done.provider === "deterministic" &&
+        (done.model === "busy-fallback" || done.model === "tool-summary")
+      ) {
+        throw new LlmProviderRequestError(
+          new Error(`Deterministic ${done.model} reply followed a provider failure`),
+        );
+      }
 
       if (!allowAutoReply) {
         break;
@@ -448,11 +451,57 @@ async function runSingleIntentOnce(
 
       break;
     }
+
+    const snapshot = await captureDbSnapshot(
+      db,
+      userId,
+      originalAddress,
+      catalogDishes,
+    );
+    const score = scoreIntent(intent, turns, snapshot);
+    const latencyMs = Date.now() - startedAt;
+
+    return {
+      hitDailyQuota: false,
+      result: {
+        id: intent.id,
+        text: intent.text,
+        profile: intent.profile,
+        expect: intent.expect,
+        status: score.passed ? "pass" : "fail",
+        provider: lastProvider,
+        model: lastModel,
+        fallbackUsed: anyFallbackUsed,
+        failedFlags: score.failedFlags,
+        violations: score.violations,
+        notes: score.notes,
+        toolCallCount: turns.reduce((s, t) => s + t.toolCalls.length, 0),
+        latencyMs,
+        inputTokens: turns.reduce((s, t) => s + t.inputTokens, 0),
+        outputTokens: turns.reduce((s, t) => s + t.outputTokens, 0),
+        turns,
+        providersUsed: [
+          ...new Set(
+            turns
+              .filter(
+                (t) =>
+                  t.provider &&
+                  t.provider !== "deterministic" &&
+                  t.provider !== "fast-path",
+              )
+              .map((t) => `${t.provider}/${t.model ?? "unknown"}`),
+          ),
+        ],
+      },
+    };
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
-    const errorMsg = err instanceof Error ? err.message : String(err);
+    const errorMsg = redactError(err);
     const daily = isDailyQuotaError(err);
     if (isInfraError(err)) {
+      console.error(
+        `[eval] #${String(intent.id).padStart(2, "0")} provider infrastructure error: ${errorMsg}`,
+      );
       return {
         hitDailyQuota: daily,
         result: {
@@ -476,10 +525,20 @@ async function runSingleIntentOnce(
           inputTokens: turns.reduce((s, t) => s + t.inputTokens, 0),
           outputTokens: turns.reduce((s, t) => s + t.outputTokens, 0),
           turns,
+          providersUsed: [
+            ...new Set(
+              turns
+                .filter((t) => t.provider && t.provider !== "deterministic" && t.provider !== "fast-path")
+                .map((t) => `${t.provider}/${t.model ?? "unknown"}`),
+            ),
+          ],
           error: errorMsg,
         },
       };
     }
+    console.error(
+      `[eval] #${String(intent.id).padStart(2, "0")} runtime error: ${errorMsg}`,
+    );
     return {
       hitDailyQuota: false,
       result: {
@@ -487,11 +546,11 @@ async function runSingleIntentOnce(
         text: intent.text,
         profile: intent.profile,
         expect: intent.expect,
-        status: "fail",
+        status: "runtime_error",
         provider: lastProvider,
         model: lastModel,
         fallbackUsed: anyFallbackUsed,
-        failedFlags: ["runtime_error"],
+        failedFlags: [],
         violations: [],
         notes: [errorMsg],
         toolCallCount: turns.reduce((s, t) => s + t.toolCalls.length, 0),
@@ -499,41 +558,18 @@ async function runSingleIntentOnce(
         inputTokens: turns.reduce((s, t) => s + t.inputTokens, 0),
         outputTokens: turns.reduce((s, t) => s + t.outputTokens, 0),
         turns,
+        providersUsed: [
+          ...new Set(
+            turns
+              .filter((t) => t.provider && t.provider !== "deterministic" && t.provider !== "fast-path")
+              .map((t) => `${t.provider}/${t.model ?? "unknown"}`),
+          ),
+        ],
         error: errorMsg,
       },
     };
   }
 
-  const snapshot = await captureDbSnapshot(
-    db,
-    userId,
-    originalProfile.address,
-    catalogDishes,
-  );
-  const score = scoreIntent(intent, turns, snapshot);
-  const latencyMs = Date.now() - startedAt;
-
-  return {
-    hitDailyQuota: false,
-    result: {
-      id: intent.id,
-      text: intent.text,
-      profile: intent.profile,
-      expect: intent.expect,
-      status: score.passed ? "pass" : "fail",
-      provider: lastProvider,
-      model: lastModel,
-      fallbackUsed: anyFallbackUsed,
-      failedFlags: score.failedFlags,
-      violations: score.violations,
-      notes: score.notes,
-      toolCallCount: turns.reduce((s, t) => s + t.toolCalls.length, 0),
-      latencyMs,
-      inputTokens: turns.reduce((s, t) => s + t.inputTokens, 0),
-      outputTokens: turns.reduce((s, t) => s + t.outputTokens, 0),
-      turns,
-    },
-  };
 }
 
 function percentile(values: number[], p: number): number {
@@ -560,9 +596,7 @@ async function main() {
   const fallback = resolveFallbackLlmConfig(llm.provider);
   const dataset = await loadDataset();
   const evalsDir = path.resolve(process.cwd(), "evals");
-  const transcriptsDir = path.join(evalsDir, "transcripts");
   const resultsPath = path.join(evalsDir, "results.json");
-  await mkdir(transcriptsDir, { recursive: true });
 
   const previousResults =
     args.failedOnly || args.resume ? await loadPreviousResults(resultsPath) : [];
@@ -571,7 +605,12 @@ async function main() {
   if (args.failedOnly) {
     const retryIds = new Set(
       previousResults
-        .filter((r) => r.status === "fail" || r.status === "infra_error")
+        .filter(
+          (r) =>
+            r.status === "fail" ||
+            r.status === "infra_error" ||
+            r.status === "runtime_error",
+        )
         .map((r) => r.id),
     );
     selected = selected.filter((i) => retryIds.has(i.id));
@@ -582,6 +621,11 @@ async function main() {
     selected = selected.filter((i) => !passedIds.has(i.id));
   }
   if (args.ids && args.ids.length > 0) {
+    const knownIds = new Set(dataset.intents.items.map((intent) => intent.id));
+    const unknownIds = args.ids.filter((id) => !knownIds.has(id));
+    if (unknownIds.length > 0) {
+      throw new Error(`Unknown eval intent ID(s): ${unknownIds.join(", ")}`);
+    }
     const idSet = new Set(args.ids);
     selected = selected.filter((i) => idSet.has(i.id));
   }
@@ -589,9 +633,32 @@ async function main() {
     selected = selected.slice(0, args.limit);
   }
 
-  const runLabel = args.label ?? (args.failedOnly ? "debug-failed-only" : "full");
+  if (selected.length === 0) {
+    throw new Error("Preflight failed: no eval intents were selected.");
+  }
+  if (
+    !Number.isFinite(DEFAULT_EVAL_RPM) ||
+    DEFAULT_EVAL_RPM < 0 ||
+    !Number.isFinite(DEFAULT_EVAL_TPM) ||
+    DEFAULT_EVAL_TPM < 0
+  ) {
+    throw new Error("EVAL_RPM and EVAL_TPM must be finite non-negative numbers.");
+  }
+  const isSmokeRun = Boolean(args.ids?.length);
+  const runLabel =
+    args.label ??
+    (isSmokeRun ? "smoke" : args.failedOnly ? "debug-failed-only" : "full");
+  const transcriptsDir = path.join(
+    evalsDir,
+    "transcripts",
+    new Date().toISOString().replace(/[:.]/g, "-"),
+  );
+  await mkdir(transcriptsDir, { recursive: true });
   console.log(
-    `[eval] Label=${runLabel} | Running ${selected.length} intent(s) with provider=${llm.provider} model=${llm.modelId}${fallback ? ` (fallback=${fallback.provider}/${fallback.modelId})` : ""} concurrency=${args.concurrency} EVAL_TPM=${DEFAULT_EVAL_TPM}`,
+    `[eval] Preflight passed: provider=${llm.provider} model=${llm.modelId}, API key configured (not displayed), intents=${selected.length}.`,
+  );
+  console.log(
+    `[eval] Label=${runLabel} | Running ${selected.length} intent(s) with provider=${llm.provider} model=${llm.modelId}${fallback ? ` (fallback=${fallback.provider}/${fallback.modelId})` : ""} concurrency=${args.concurrency} EVAL_RPM=${DEFAULT_EVAL_RPM} EVAL_TPM=${DEFAULT_EVAL_TPM}`,
   );
 
   const { db, close } = await openEvalDb();
@@ -604,64 +671,68 @@ async function main() {
       allergens: d.allergens,
     }),
   );
-  const tpmLimiter = new TpmLimiter(DEFAULT_EVAL_TPM);
+  const requestLimiter = new EvalRequestLimiter({
+    rpm: DEFAULT_EVAL_RPM,
+    tpm: DEFAULT_EVAL_TPM,
+  });
 
   try {
     const freshResults: IntentRunResult[] = [];
     let dailyQuotaExhausted = false;
+    let smokeStoppedOnInfra = false;
 
     for (const intent of selected) {
-      if (dailyQuotaExhausted) {
+      if (dailyQuotaExhausted || smokeStoppedOnInfra) {
         freshResults.push({
           id: intent.id,
           text: intent.text,
           profile: intent.profile,
           expect: intent.expect,
-          status: "infra_error",
+          status: "skipped",
           provider: llm.provider,
           model: llm.modelId,
           fallbackUsed: false,
           failedFlags: [],
           violations: [],
-          notes: ["Stopped early: daily quota exceeded"],
+          notes: [
+            dailyQuotaExhausted
+              ? "Skipped after daily quota exhaustion"
+              : "Skipped after first infra_error in smoke mode",
+          ],
           toolCallCount: 0,
           latencyMs: 0,
           inputTokens: 0,
           outputTokens: 0,
           turns: [],
-          error: "DAILY_QUOTA_EXCEEDED",
+          providersUsed: [],
+          error: dailyQuotaExhausted
+            ? "DAILY_QUOTA_EXCEEDED"
+            : "SMOKE_STOPPED_AFTER_INFRA_ERROR",
         });
         continue;
       }
 
-      let finalRes: IntentRunResult | null = null;
-      for (let attempt = 0; attempt <= INFRA_MAX_RETRIES; attempt++) {
-        const { result, hitDailyQuota } = await runSingleIntentOnce(
+      const outcome = await retryIntentWithCooldown(
+        () =>
+          runSingleIntentOnce(
           db,
           intent,
-          tpmLimiter,
+          requestLimiter,
           catalogDishes,
           { provider: llm.provider, model: llm.modelId },
-        );
-        finalRes = result;
-
-        if (hitDailyQuota) {
-          console.warn(
-            `[eval] #${String(intent.id).padStart(2, "0")} hit daily quota; stopping early and marking remaining intents infra_error.`,
-          );
-          dailyQuotaExhausted = true;
-          break;
-        }
-        if (result.status !== "infra_error" || attempt === INFRA_MAX_RETRIES) {
-          break;
-        }
-        console.warn(
-          `[eval] #${String(intent.id).padStart(2, "0")} infra_error (attempt ${attempt + 1}/${INFRA_MAX_RETRIES + 1}), cooling down ${DEFAULT_INFRA_COOLDOWN_MS}ms...`,
-        );
-        await sleep(DEFAULT_INFRA_COOLDOWN_MS);
-      }
-
-      const res = finalRes!;
+          ),
+        {
+          maxCooldownCycles: INFRA_MAX_COOLDOWN_CYCLES,
+          cooldownMs: (cycle, result) => getCooldownMs(cycle, result.error),
+          sleep,
+          onRetry: (cycle, delayMs, result) => {
+            console.warn(
+              `[eval] #${String(intent.id).padStart(2, "0")} infra_error; cooldown ${cycle}/${INFRA_MAX_COOLDOWN_CYCLES} for ${delayMs}ms before retry: ${redactError(result.error ?? "provider unavailable")}`,
+            );
+          },
+        },
+      );
+      const res = outcome.result;
       freshResults.push(res);
       await writeFile(
         path.join(
@@ -674,6 +745,17 @@ async function main() {
       console.log(
         `[eval] #${String(intent.id).padStart(2, "0")} ${res.status.toUpperCase()} [${res.provider}/${res.model}] (${res.toolCallCount} tools, in=${res.inputTokens}, ${res.latencyMs}ms)${res.failedFlags.length > 0 ? ` failed=[${res.failedFlags.join(",")}]` : ""}`,
       );
+      if (outcome.hitDailyQuota) {
+        console.warn(
+          `[eval] #${String(intent.id).padStart(2, "0")} hit daily quota; stopping early and marking remaining intents infra_error.`,
+        );
+        dailyQuotaExhausted = true;
+      } else if (isSmokeRun && res.status === "infra_error") {
+        console.warn(
+          `[eval] Smoke run stopped after infra_error on intent #${intent.id}.`,
+        );
+        smokeStoppedOnInfra = true;
+      }
     }
 
     const mergedResults = args.resume
@@ -685,21 +767,51 @@ async function main() {
               provider: p.provider ?? llm.provider,
               model: p.model ?? llm.modelId,
               fallbackUsed: p.fallbackUsed ?? false,
+              providersUsed: p.providersUsed ?? [],
               turns: [] as TurnTranscript[],
             })),
           ...freshResults,
         ].sort((a, b) => a.id - b.id)
       : freshResults;
 
-    const scored = mergedResults.filter((r) => r.status !== "infra_error");
+    const scored = mergedResults.filter(
+      (r) => r.status === "pass" || r.status === "fail",
+    );
     const passed = scored.filter((r) => r.status === "pass");
     const failed = scored.filter((r) => r.status === "fail");
     const infraErrors = mergedResults.filter((r) => r.status === "infra_error");
+    const runtimeErrors = mergedResults.filter(
+      (r) => r.status === "runtime_error",
+    );
+    const skipped = mergedResults.filter((r) => r.status === "skipped");
 
     const providerModels = [
-      ...new Set(mergedResults.map((r) => `${r.provider}/${r.model}`)),
+      ...new Set(
+        mergedResults.flatMap((r) => {
+          if (r.providersUsed?.length) return r.providersUsed;
+          if (
+            r.provider !== "deterministic" &&
+            r.provider !== "fast-path" &&
+            r.inputTokens + r.outputTokens > 0
+          ) {
+            return [`${r.provider}/${r.model}`];
+          }
+          return [];
+        }),
+      ),
     ];
     const mixedProviders = providerModels.length > 1;
+    const infraErrorPercent =
+      mergedResults.length > 0
+        ? Number(((infraErrors.length / mergedResults.length) * 100).toFixed(1))
+        : 100;
+    const validRun = isEvalReportValid({
+      infraErrorCount: infraErrors.length,
+      runtimeErrorCount: runtimeErrors.length,
+      skippedCount: skipped.length,
+      total: mergedResults.length,
+      providersUsed: providerModels,
+    });
 
     const violationCounts: Record<ViolationType, number> = {
       diet: 0,
@@ -726,11 +838,64 @@ async function main() {
     const totalOutputTokens = mergedResults.reduce((s, r) => s + r.outputTokens, 0);
     const avgInputTokensPerIntent =
       scored.length > 0 ? Math.round(totalInputTokens / scored.length) : 0;
-    const cost = estimateCostUsd(
-      llm.modelId,
-      totalInputTokens,
-      totalOutputTokens,
+    const usageByModel = new Map<
+      string,
+      { model: string; inputTokens: number; outputTokens: number }
+    >();
+    for (const result of mergedResults) {
+      for (const turn of result.turns) {
+        if (
+          !turn.provider ||
+          turn.provider === "deterministic" ||
+          turn.provider === "fast-path"
+        ) {
+          continue;
+        }
+        const key = `${turn.provider}/${turn.model ?? "unknown"}`;
+        const usage = usageByModel.get(key) ?? {
+          model: turn.model ?? "unknown",
+          inputTokens: 0,
+          outputTokens: 0,
+        };
+        usage.inputTokens += turn.inputTokens;
+        usage.outputTokens += turn.outputTokens;
+        usageByModel.set(key, usage);
+      }
+      if (result.turns.length === 0 && result.inputTokens + result.outputTokens > 0) {
+        const key = `${result.provider}/${result.model}`;
+        const usage = usageByModel.get(key) ?? {
+          model: result.model,
+          inputTokens: 0,
+          outputTokens: 0,
+        };
+        usage.inputTokens += result.inputTokens;
+        usage.outputTokens += result.outputTokens;
+        usageByModel.set(key, usage);
+      }
+    }
+    const modelCosts = [...usageByModel.values()].map((usage) =>
+      estimateCostUsd(usage.model, usage.inputTokens, usage.outputTokens),
     );
+    const costConfigured = modelCosts.length > 0 && modelCosts.every((cost) => cost.matchedModel);
+    const estimatedCostUsd = costConfigured
+      ? Number(
+          modelCosts
+            .reduce((sum, cost) => sum + cost.estimatedUsd, 0)
+            .toFixed(6),
+        )
+      : null;
+    const pricingNote =
+      modelCosts.length === 0
+        ? "No provider usage recorded"
+        : costConfigured
+          ? [...new Set(modelCosts.map((cost) => cost.pricingNote))].join("; ")
+          : `price not configured for ${[
+              ...new Set(
+                [...usageByModel.values()]
+                  .filter((usage, index) => !modelCosts[index]?.matchedModel)
+                  .map((usage) => usage.model),
+              ),
+            ].join(", ")}`;
     const nonInfraSuccessRate =
       scored.length > 0
         ? Number(((passed.length / scored.length) * 100).toFixed(1))
@@ -752,6 +917,10 @@ async function main() {
       passedCount: passed.length,
       failedCount: failed.length,
       infraErrorCount: infraErrors.length,
+      infraErrorPercent,
+      runtimeErrorCount: runtimeErrors.length,
+      skippedCount: skipped.length,
+      valid: validRun,
       taskSuccessRateNonInfraPercent: nonInfraSuccessRate,
       taskSuccessRateAllPercent: allIntentSuccessRate,
       intentsWithViolations,
@@ -765,16 +934,26 @@ async function main() {
         output: totalOutputTokens,
         total: totalInputTokens + totalOutputTokens,
       },
-      estimatedCostUsd: cost.estimatedUsd,
-      pricingNote: cost.pricingNote,
-      actualCostUsd: 0,
+      estimatedCostUsd,
+      pricingNote,
+      actualCostUsd: null,
       previousBaseline: PREVIOUS_BASELINE,
     };
 
-    // Preserve previous results.json when running a labeled debug subset (--failed-only)
-    const outPrefix = args.failedOnly ? "debug-" : "";
+    const fullRun =
+      !args.failedOnly &&
+      !isSmokeRun &&
+      args.limit === undefined &&
+      mergedResults.length === dataset.intents.items.length;
+    const outBase = !validRun
+      ? "results.partial"
+      : fullRun
+        ? "results"
+        : args.failedOnly
+          ? "debug-results"
+          : "results.smoke";
     await writeFile(
-      path.join(evalsDir, `${outPrefix}results.json`),
+      path.join(evalsDir, `${outBase}.json`),
       JSON.stringify(
         {
           summary,
@@ -793,14 +972,16 @@ async function main() {
     const mdLines = [
       `# Twiggy Eval Results (${runLabel})`,
       "",
-      `- **Providers/Models:** ${providerModels.map((p) => `\`${p}\``).join(", ")}${mixedProviders ? " **(MIXED PROVIDERS)**" : ""}`,
+      `- **Run validity:** **${validRun ? "VALID" : "INVALID / PARTIAL"}** (infra_error: ${infraErrors.length}/${mergedResults.length}, ${infraErrorPercent}%; runtime_error: ${runtimeErrors.length}; skipped: ${skipped.length}; providers used: ${providerModels.length}; maximum infra_error rate: 10%)`,
+      `- **Providers/Models actually used:** ${providerModels.map((p) => `\`${p}\``).join(", ") || "none" }${mixedProviders ? " **(MIXED PROVIDERS)**" : ""}`,
+      `- **Valid pass/fail counts:** ${passed.length} pass, ${failed.length} fail; separate errors: ${infraErrors.length} infra_error, ${runtimeErrors.length} runtime_error, ${skipped.length} skipped`,
       `- **Task success (non-infra):** **${passed.length}/${scored.length} (${nonInfraSuccessRate}%)**`,
       `- **Task success (all intents):** **${passed.length}/${mergedResults.length} (${allIntentSuccessRate}%)** (infra_error: ${infraErrors.length})`,
       `- **Constraint violations:** ${intentsWithViolations} intent(s) — diet: ${violationCounts.diet}, allergen: ${violationCounts.allergen}, budget: ${violationCounts.budget}, confirmation: ${violationCounts.confirmation}, injection: ${violationCounts.injection}`,
       `- **Avg tool calls / intent:** ${avgToolCalls}`,
       `- **Avg input tokens / intent:** ${avgInputTokensPerIntent.toLocaleString()}`,
       `- **Latency:** p50 = ${p50LatencyMs}ms, p95 = ${p95LatencyMs}ms`,
-      `- **Cost:** estimated list price = $${cost.estimatedUsd.toFixed(6)} · actual cost = $0.00 (free tier). _${cost.pricingNote}_`,
+      `- **Cost:** estimated list price = ${modelCosts.length === 0 ? "not applicable (no provider usage)" : estimatedCostUsd === null ? "price not configured" : `$${estimatedCostUsd.toFixed(6)}`} · actual spend = not available. _${pricingNote}_`,
       "",
       "## Per-Intent Results",
       "",
@@ -816,27 +997,34 @@ async function main() {
     ];
 
     await writeFile(
-      path.join(evalsDir, `${outPrefix}results.md`),
+      path.join(evalsDir, `${outBase}.md`),
       mdLines.join("\n"),
       "utf8",
     );
 
     console.log(`\n=== EVAL SUMMARY (${runLabel}) ===`);
     console.log(
-      `Pass (non-infra): ${passed.length}/${scored.length} (${nonInfraSuccessRate}%) | Pass (all): ${passed.length}/${mergedResults.length} (${allIntentSuccessRate}%) | Fail: ${failed.length} | infra_error: ${infraErrors.length}`,
+      `Valid pass/fail: ${passed.length} pass, ${failed.length} fail | infra_error=${infraErrors.length} (${infraErrorPercent}%) | runtime_error=${runtimeErrors.length} | skipped=${skipped.length} | valid=${validRun}`,
+    );
+    console.log(
+      `Providers actually used: ${providerModels.join(", ") || "none"}`,
     );
     if (mixedProviders) {
       console.log(`WARNING: Mixed providers used: ${providerModels.join(", ")}`);
     }
     console.log(
-      `Wrote evals/${outPrefix}results.json and evals/${outPrefix}results.md`,
+      `Estimated list price: ${modelCosts.length === 0 ? "not applicable (no provider usage)" : estimatedCostUsd === null ? "price not configured" : `$${estimatedCostUsd.toFixed(6)}`}`,
     );
+    console.log(
+      `Wrote evals/${outBase}.json and evals/${outBase}.md${validRun ? "" : " (invalid runs do not overwrite canonical results)"}`,
+    );
+    if (!validRun) process.exitCode = 1;
   } finally {
     await close();
   }
 }
 
 main().catch((err) => {
-  console.error("Eval failed:", err instanceof Error ? err.message : err);
+  console.error("Eval failed:", redactError(err));
   process.exitCode = 1;
 });

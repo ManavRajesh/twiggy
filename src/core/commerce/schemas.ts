@@ -170,15 +170,40 @@ export const restaurantSearchResultSchema = z.object({
   matching_dishes: z.array(dishResultSchema).min(1),
 });
 
+export const queryMatchTypeSchema = z.enum([
+  "restaurant_name_exact",
+  "restaurant_name_partial",
+  "cuisine",
+  "dish",
+  "none",
+]);
+
+export const safeAlternativeSchema = z.object({
+  restaurant_id: z.string(),
+  restaurant_name: z.string(),
+  cuisine: z.string(),
+  restaurant_rating: z.number().finite().min(0).max(5),
+  dish_id: z.string(),
+  dish_name: z.string(),
+  price: z.number().int().nonnegative(),
+  eta_minutes: z.number().int().positive(),
+});
+
 export const searchDiagnosticsSchema = z.object({
-  cuisine_matches: z.number().int().nonnegative(),
-  hidden_by_allergen: z.number().int().nonnegative(),
-  hidden_by_diet: z.number().int().nonnegative(),
-  over_price: z.number().int().nonnegative(),
-  over_eta: z.number().int().nonnegative(),
-  spice_mismatch: z.number().int().nonnegative(),
-  closed: z.number().int().nonnegative(),
-  available_cuisines_in_city: z.array(z.string()).optional(),
+  restaurants_in_city_open: z.number().int().nonnegative(),
+  restaurants_matching_query: z.number().int().nonnegative(),
+  dishes_matching_query: z.number().int().nonnegative(),
+  removed_by_allergen: z.number().int().nonnegative(),
+  removed_by_diet: z.number().int().nonnegative(),
+  removed_by_price: z.number().int().nonnegative(),
+  removed_by_eta: z.number().int().nonnegative(),
+  removed_by_spice: z.number().int().nonnegative(),
+  removed_by_rating: z.number().int().nonnegative(),
+  removed_by_closed: z.number().int().nonnegative(),
+  available_cuisines_in_city: z.array(z.string()),
+  closest_restaurant_names: z.array(z.string()).max(3),
+  query_match_type: queryMatchTypeSchema,
+  query_match_mode: z.enum(["all_tokens", "any_significant_token", "none"]),
 });
 
 export const searchResponseSchema = z.object({
@@ -186,7 +211,9 @@ export const searchResponseSchema = z.object({
   total_restaurants: z.number().int().nonnegative(),
   hidden_for_safety: hiddenForSafetySchema,
   restaurants: z.array(restaurantSearchResultSchema),
-  diagnostics: searchDiagnosticsSchema.optional(),
+  query_match_type: queryMatchTypeSchema,
+  safe_alternatives: z.array(safeAlternativeSchema).max(3).optional(),
+  diagnostics: searchDiagnosticsSchema,
 });
 
 export const menuResponseSchema = z.object({

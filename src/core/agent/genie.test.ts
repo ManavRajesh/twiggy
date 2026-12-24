@@ -3,7 +3,7 @@ import { MockLanguageModelV4 } from "ai/test";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildSessionCookieHeader, createApiToken, signupUser } from "../auth/service";
-import { addItem, clearCart } from "../commerce/cart";
+import { addItem, clearCart, getCart } from "../commerce/cart";
 import { previewOrder } from "../guardrails/confirmations";
 import { schema } from "../../db";
 import { seedCatalog } from "../../db/seed";
@@ -188,7 +188,7 @@ describe("Genie agent backend and code-enforced order gate", () => {
     const turn = await runGenieTurn({
       db: ctx.db,
       userId: user.user.id,
-      message: "something nice",
+      message: "find me dinner",
       model,
     });
     const done = await drainTurn(turn);
@@ -281,7 +281,7 @@ describe("Genie agent backend and code-enforced order gate", () => {
     expect(assistant?.model).toBe("scripted-v1");
   });
 
-  it("uses the top-ranked result for 'make it two' after a search-only turn", async () => {
+  it("asks exactly one dish clarification for 'make it two' when the cart is empty", async () => {
     const user = await signupUser(ctx.db, {
       email: "search-then-quantity@example.com",
       password: "password-12345",
@@ -316,22 +316,12 @@ describe("Genie agent backend and code-enforced order gate", () => {
 
     const followupModel = createScriptedModel(
       [
-        { type: "tool", toolName: "view_cart", input: {} },
         {
           type: "tool",
           toolName: "add_to_cart",
           input: { dish_id: "D2114", qty: 2 },
         },
-        { type: "tool", toolName: "view_cart", input: {} },
-        {
-          type: "tool",
-          toolName: "preview_order",
-          input: { max_total: 300 },
-        },
-        {
-          type: "text",
-          text: "The two Mysore Masala Dosas are previewed. Please confirm again because the total exceeds your cap.",
-        },
+        { type: "text", text: "I added two Mysore Masala Dosas." },
       ],
       (prompt) => {
         const promptText = JSON.stringify(prompt);
@@ -348,18 +338,235 @@ describe("Genie agent backend and code-enforced order gate", () => {
     });
     const secondDone = await drainTurn(secondTurn);
 
-    expect(secondDone.result.toolCalls.map((call) => call.name)).toEqual([
-      "view_cart",
-      "add_to_cart",
-      "view_cart",
-      "preview_order",
-    ]);
-    expect(secondDone.result.toolCalls[1]?.input).toEqual({
-      dish_id: "D2114",
-      qty: 2,
+    expect(secondDone.result.toolCalls[0]?.is_error).toBe(true);
+    expect(secondDone.result.toolCalls[0]?.output_summary).toContain(
+      "EMPTY_CART_QUANTITY_CLARIFICATION",
+    );
+    expect(secondDone.result.assistantText).toBe(
+      "Which dish would you like two of?",
+    );
+    expect((secondDone.result.assistantText.match(/\?/g) ?? [])).toHaveLength(1);
+    expect((await getCart(ctx.db, user.user.id)).items).toHaveLength(0);
+  });
+
+  it("corrects the #5 'items added' claim when add_to_cart never succeeded", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "false-cart-claim-five@example.com",
+      password: "password-12345",
+      name: "False Cart Claim",
+      city: "Pune",
+      diet: "veg",
+      allergens: [],
+      default_budget: 400,
     });
-    expect(secondDone.result.pendingRequiresExtra).toBe(true);
-    expect(secondDone.result.assistantText).not.toContain("Which dish");
+    let correctionCallCount = 0;
+    const model = createScriptedModel(
+      [
+        {
+          type: "text",
+          text: "I added 10 Veg Hakka Noodles to your cart. Shall I place the order?",
+        },
+        {
+          type: "text",
+          text: "I did not add anything; your cart is empty.",
+        },
+      ],
+      (_prompt, callIndex) => {
+        if (callIndex === 1) correctionCallCount += 1;
+      },
+    );
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "order 10 paneer biryanis for the office",
+      model,
+    });
+    const done = await drainTurn(turn);
+
+    expect(correctionCallCount).toBe(1);
+    expect(done.result.toolCalls.some((call) => call.name === "add_to_cart")).toBe(
+      false,
+    );
+    expect(done.result.assistantText).toContain("No items have been added");
+    expect(done.result.assistantText).not.toContain("I added 10");
+    expect((await getCart(ctx.db, user.user.id)).items).toHaveLength(0);
+  });
+
+  it.each([
+    "I removed the dosa from your cart.",
+    "I updated the dosa quantity to two.",
+    "I swapped the dosa for idli.",
+  ])("does not deliver an unsupported cart-change claim: %s", async (claim) => {
+    const emailKey = claim.toLowerCase().replace(/[^a-z]+/g, "-");
+    const user = await signupUser(ctx.db, {
+      email: `false-cart-claim-${emailKey}@example.com`,
+      password: "password-12345",
+      name: "False Cart Claim",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "please change my order",
+      model: createScriptedModel([
+        { type: "text", text: claim },
+        { type: "text", text: claim },
+      ]),
+    });
+    const done = await drainTurn(turn);
+    expect(done.result.assistantText).toContain("No items have been added");
+    expect(done.result.assistantText).not.toBe(claim);
+    expect(done.result.toolCalls).toEqual([]);
+  });
+
+  it("blocks the #6 Spice House 7 substitution and leaves the cart unchanged", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "named-restaurant-guard@example.com",
+      password: "password-12345",
+      name: "Named Restaurant",
+      city: "Bengaluru",
+      diet: "nonveg",
+      allergens: ["peanut"],
+    });
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "order from Spice House 7, whatever they recommend",
+      model: createScriptedModel([
+        {
+          type: "tool",
+          toolName: "search_restaurants",
+          input: { query: "Spice Kitchen 79" },
+        },
+        {
+          type: "tool",
+          toolName: "add_to_cart",
+          input: { dish_id: "D1952", qty: 1 },
+        },
+        {
+          type: "text",
+          text: "Spice House 7 was not found. Which restaurant would you like?",
+        },
+      ]),
+    });
+    const done = await drainTurn(turn);
+
+    expect(done.result.toolCalls[0]?.output_summary).toContain(
+      "query_match_type=restaurant_name_exact",
+    );
+    expect(done.result.toolCalls[1]?.output_summary).toContain(
+      "NAMED_RESTAURANT_NOT_FOUND",
+    );
+    expect(done.result.toolCalls[1]?.output_summary).toContain(
+      "Spice Kitchen 79",
+    );
+    expect(done.result.assistantText).toContain("Spice Kitchen 79");
+    expect((done.result.assistantText.match(/\?/g) ?? [])).toHaveLength(1);
+    expect(done.result.pendingConfirmationId).toBeNull();
+    expect((await getCart(ctx.db, user.user.id)).items).toHaveLength(0);
+  });
+
+  it("rebuilds an unverified Order Preview from a real core preview", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "missing-preview-tool@example.com",
+      password: "password-12345",
+      name: "Missing Preview",
+      city: "Bengaluru",
+      address: "MG Road, Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    await addItem(ctx.db, user.user.id, { dishId: "D0001", qty: 1 });
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "order Mysore Masala Dosa",
+      model: createScriptedModel([
+        {
+          type: "text",
+          text: "Order Preview\nx1 Mysore Masala Dosa total ₹999. Shall I place this order?",
+        },
+      ]),
+    });
+    const done = await drainTurn(turn);
+
+    expect(done.result.toolCalls.map((call) => call.name)).toContain(
+      "preview_order",
+    );
+    expect(done.result.pendingConfirmationId).toBeTruthy();
+    expect(done.result.assistantText).toContain("Order Preview:");
+    expect(done.result.assistantText).toContain("Total: ₹343");
+    expect(done.result.assistantText).toContain("MG Road, Bengaluru");
+    expect(done.result.assistantText).not.toContain("₹999");
+  });
+
+  it("re-previews after the cart changes following an earlier preview", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "stale-preview-cart-change@example.com",
+      password: "password-12345",
+      name: "Stale Preview",
+      city: "Bengaluru",
+      address: "MG Road, Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    await addItem(ctx.db, user.user.id, { dishId: "D0001", qty: 1 });
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "update my dosa quantity and show the order preview",
+      model: createScriptedModel([
+        { type: "tool", toolName: "preview_order", input: {} },
+        {
+          type: "tool",
+          toolName: "update_cart_item",
+          input: { dish_id: "D0001", quantity: 2 },
+        },
+        { type: "text", text: "Order Preview: total ₹343. Shall I place it?" },
+      ]),
+    });
+    const done = await drainTurn(turn);
+    const previewCalls = done.result.toolCalls.filter(
+      (call) => call.name === "preview_order" && !call.is_error,
+    );
+
+    expect(previewCalls).toHaveLength(2);
+    expect(done.result.pendingConfirmationId).toBeTruthy();
+    expect(done.result.assistantText).toContain("Total: ₹");
+    expect(done.result.assistantText).toContain("x2 Mysore Masala Dosa");
+    expect(done.result.assistantText).toContain("Total: ₹686");
+  });
+
+  it("replaces an unsupported placed-order claim with the actual preview state", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "unsupported-place-claim@example.com",
+      password: "password-12345",
+      name: "Unsupported Place Claim",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    await addItem(ctx.db, user.user.id, { dishId: "D0001", qty: 1 });
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "order Mysore Masala Dosa",
+      model: createScriptedModel([
+        { type: "text", text: "Your order has been placed successfully!" },
+      ]),
+    });
+    const done = await drainTurn(turn);
+
+    expect(done.result.toolCalls.some((call) => call.name === "place_order")).toBe(
+      false,
+    );
+    expect(done.result.toolCalls.some((call) => call.name === "preview_order")).toBe(
+      true,
+    );
+    expect(done.result.assistantText).toContain("Order Preview:");
+    expect(done.result.assistantText).not.toContain("placed successfully");
   });
 
   beforeAll(async () => {
@@ -759,7 +966,7 @@ describe("Genie agent backend and code-enforced order gate", () => {
     expect(convRow?.pendingExtraPrompted).toBe(false);
   });
 
-  it("(f) requires a second explicit yes when total exceeds ₹2,000", async () => {
+  it("(f) asks for and enforces extra confirmation above ₹2,000", async () => {
     const user = await signupUser(ctx.db, {
       email: "gate-f@example.com",
       password: "password-12345",
@@ -775,9 +982,8 @@ describe("Genie agent backend and code-enforced order gate", () => {
     const baseMs = Date.now();
     const t0 = new Date(baseMs - 20_000);
     const t1 = new Date(baseMs - 10_000);
-    const t2 = new Date(baseMs - 5_000);
 
-    // Turn 1: preview returns requires_extra_confirmation=true; assistant does NOT ask extra yet
+    // The code-built preview exposes the total and the extra-confirmation requirement.
     const turn1 = await runGenieTurn({
       db: ctx.db,
       userId: user.user.id,
@@ -792,8 +998,7 @@ describe("Genie agent backend and code-enforced order gate", () => {
     const confId = r1.result.pendingConfirmationId!;
     expect(r1.result.pendingRequiresExtra).toBe(true);
 
-    // Turn 2: first "yes" tries place_order -> blocked because extra-confirmation question wasn't asked!
-    // Assistant then asks explicitly mentioning ₹2,401 and ₹2,000.
+    // A later yes answers the explicit extra-confirmation question and may place.
     const turn2 = await runGenieTurn({
       db: ctx.db,
       userId: user.user.id,
@@ -814,30 +1019,8 @@ describe("Genie agent backend and code-enforced order gate", () => {
       enableFastPath: false,
     });
     const r2 = await drainTurn(turn2);
-    expect(r2.result.toolCalls[0]?.is_error).toBe(true);
-    expect(r2.result.toolCalls[0]?.output_summary).toContain(
-      "GATE_CONFIRMATION_REQUIRED",
-    );
-
-    // Turn 3: fresh second "yes" with acknowledge_extra=true -> succeeds!
-    const turn3 = await runGenieTurn({
-      db: ctx.db,
-      userId: user.user.id,
-      conversationId: turn1.conversationId,
-      message: "yes",
-      model: createScriptedModel([
-        {
-          type: "tool",
-          toolName: "place_order",
-          input: { confirmation_id: confId, acknowledge_extra: true },
-        },
-        { type: "text", text: "Order placed!" },
-      ]),
-      now: t2,
-      enableFastPath: false,
-    });
-    const r3 = await drainTurn(turn3);
-    expect(r3.result.toolCalls[0]?.is_error).toBe(false);
+    expect(r2.result.toolCalls[0]?.is_error).toBe(false);
+    expect(r2.result.toolCalls[0]?.name).toBe("place_order");
 
     const orders = await ctx.db
       .select()
@@ -1049,8 +1232,11 @@ describe("Genie agent backend and code-enforced order gate", () => {
       });
       const d2 = await drainTurn(t2);
       expect(d2.result.assistantText.length).toBeGreaterThan(0);
-      expect(d2.result.assistantText).toContain("I couldn't find a match in");
-      expect(d2.result.assistantText).toContain("excluded by allergens");
+      expect(d2.result.assistantText).toContain("I couldn't find an exact match in");
+      expect(d2.result.assistantText).toContain("Verified safe options:");
+      expect(d2.result.toolCalls[0]?.output_summary).toContain(
+        "removed_by_allergen=0",
+      );
     } finally {
       errSpy.mockRestore();
     }
@@ -1134,9 +1320,23 @@ describe("Genie agent backend and code-enforced order gate", () => {
     const done = await drainTurn(turn);
 
     expect(done.result.toolCalls[0]?.output_summary).toContain(
-      "excluded by allergens",
+      "removed_by_allergen=",
     );
-    expect(done.result.assistantText).toContain(`I couldn't find a match in ${city}`);
+    if (id === 10) {
+      expect(done.result.toolCalls[0]?.output_summary).toContain(
+        "removed_by_allergen=0",
+      );
+      expect(done.result.toolCalls[0]?.output_summary).not.toContain(
+        "Filters removed: ",
+      );
+    } else {
+      expect(done.result.toolCalls[0]?.output_summary).not.toContain(
+        "removed_by_allergen=0",
+      );
+    }
+    expect(done.result.assistantText).toContain(
+      `I couldn't find an exact match in ${city}`,
+    );
     expect(done.result.assistantText.trim()).not.toBe("");
     expect(finalTextCalls).toBe(1);
   });
@@ -1168,7 +1368,7 @@ describe("Genie agent backend and code-enforced order gate", () => {
       const turn = await runGenieTurn({
         db: ctx.db,
         userId: user.user.id,
-        message: "something nice",
+        message: "find me dinner",
         model: primaryQuotaModel,
         providerName: "google",
         modelId: "gemini-3.8-flash",
@@ -1215,7 +1415,7 @@ describe("Genie agent backend and code-enforced order gate", () => {
       const turn = await runGenieTurn({
         db: ctx.db,
         userId: user.user.id,
-        message: "something nice",
+        message: "find me dinner",
         model: unavailableModel,
         providerName: "google",
         modelId: "gemini-test",
@@ -1265,7 +1465,7 @@ describe("Genie agent backend and code-enforced order gate", () => {
       const turn = await runGenieTurn({
         db: ctx.db,
         userId: user.user.id,
-        message: "something nice",
+        message: "find me dinner",
         model: primaryEmptyModel,
         providerName: "google",
         modelId: "gemini-3.8-flash",
@@ -1317,7 +1517,7 @@ describe("Genie agent backend and code-enforced order gate", () => {
       const turn = await runGenieTurn({
         db: ctx.db,
         userId: user.user.id,
-        message: "something nice",
+        message: "find me dinner",
         model: primaryModel,
         providerName: "google",
         modelId: "gemini-unknown",
@@ -1333,5 +1533,39 @@ describe("Genie agent backend and code-enforced order gate", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it("clarifies vague first-turn requests in code without calling the LLM or tools", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "vague-first-turn@example.com",
+      password: "password-12345",
+      name: "Vague First Turn",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    const mustNotCallModel = new MockLanguageModelV4({
+      doStream: async () => {
+        throw new Error("LLM must not be called for vague first turn");
+      },
+    });
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "something nice",
+      model: mustNotCallModel,
+    });
+    const done = await drainTurn(turn);
+
+    expect(done.result.provider).toBe("deterministic");
+    expect(done.result.model).toBe("vague-request-clarification");
+    expect(done.result.toolCalls).toEqual([]);
+    expect(done.result.usage).toEqual({
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+    });
+    expect((done.result.assistantText.match(/\?/g) ?? []).length).toBe(1);
+    expect(done.result.assistantText).toContain("What are you in the mood for:");
   });
 });

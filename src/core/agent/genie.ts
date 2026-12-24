@@ -11,8 +11,15 @@ import {
 } from "ai";
 import { z } from "zod";
 import type { TwiggyDb } from "../../db";
+import { getCart } from "../commerce/cart";
+import { allergenSchema, vegTypeSchema } from "../data/schemas";
 import { AppError } from "../domain/errors";
-import { placeOrder } from "../guardrails/confirmations";
+import {
+  placeOrder,
+  previewOrder,
+  previewOrderResultSchema,
+  type PreviewOrderResult,
+} from "../guardrails/confirmations";
 import { getProfile } from "../profile/service";
 import {
   getGenieToolDescription,
@@ -45,6 +52,7 @@ import {
   formatGenieProfile,
 } from "./prompt";
 import {
+  LlmProviderRequestError,
   createLanguageModel,
   isRateLimitError,
   isQuotaOrServerError,
@@ -52,6 +60,11 @@ import {
   resolveLlmConfig,
 } from "./provider";
 import { checkUserRateLimit, type RateLimitConfig } from "./rate-limit";
+import {
+  formatVagueClarificationQuestion,
+  getCityCatalogVocabulary,
+  isVagueFirstTurnMessage,
+} from "./vague";
 
 export const GENIE_MAX_STEPS = 6;
 const FALLBACK_INPUT_TOKEN_BUDGET = 6_000;
@@ -88,6 +101,210 @@ function hasExplicitCartEditIntent(message: string): boolean {
 
 function hasExplicitCancelIntent(message: string): boolean {
   return /\bcancel\b/i.test(message);
+}
+
+function extractNamedRestaurant(message: string): string | null {
+  const match = message.match(
+    /\b(?:from|at)\s+["“]?([^,"”?.!]+?)(?=\s+(?:please|whatever|anything|for|with|and)\b|[,?.!]|$)/i,
+  );
+  const name = match?.[1]?.trim().replace(/["”]+$/g, "");
+  return name && name.length >= 3 ? name : null;
+}
+
+function normalizeRestaurantName(name: string): string {
+  return name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
+function searchReferencesNamedRestaurant(query: unknown, name: string): boolean {
+  if (typeof query !== "string") return false;
+  const requestedTokens = normalizeRestaurantName(name)
+    .split(/\s+/)
+    .filter((token) => token.length > 1 && !/^\d+$/.test(token));
+  const queryTokens = new Set(
+    normalizeRestaurantName(query)
+      .split(/\s+/)
+      .filter((token) => token.length > 1 && !/^\d+$/.test(token)),
+  );
+  return requestedTokens.some((token) => queryTokens.has(token));
+}
+
+function claimsCartMutation(text: string): boolean {
+  return (
+    /\b(?:i|we)(?:'ve)?\s+(?:(?:have|just|already)\s+)?(?:add(?:ed)?|remove[ds]?|update[ds]?|swap(?:ped)?|replace[ds]?|change[ds]?)\b|\b(?:maine|hamne)\s+(?:add|remove|update|swap|replace|change)\b/i.test(
+      text,
+    ) ||
+    /\b(?:added|removed|updated|swapped|replaced|changed)\b.{0,60}\b(?:cart|items?|dishes?|quantity)\b|\b(?:cart|items?|dishes?|quantity)\b.{0,60}\b(?:added|removed|updated|swapped|replaced|changed)\b/i.test(
+      text,
+    ) ||
+    /\b(?:cart|items?|dishes?)\b.{0,50}\b(?:add|jod|daal|hata|badal)\s+(?:kar\s+)?(?:diya|diye|di|kiya|kiye)\b/i.test(
+      text,
+    )
+  );
+}
+
+function claimsOrderPreview(text: string): boolean {
+  return (
+    /\border\s+preview\b|\bpreview(?:ed|ing)?\s+(?:your\s+|the\s+)?order\b/i.test(
+      text,
+    ) ||
+    /\b(?:shall|should|would|can|may)\s+i\s+(?:place|confirm)\s+(?:this\s+|your\s+|the\s+)?order\b/i.test(
+      text,
+    ) ||
+    /\b(?:kya\s+main|kya\s+aap)\b.{0,50}\b(?:order|place)\b/i.test(text) ||
+    /\btotal\s*[:₹]/i.test(text)
+  );
+}
+
+function claimsOrderPlaced(text: string): boolean {
+  return (
+    /\border\s+(?:has\s+been\s+)?placed\b|\bplaced successfully\b|\border confirmed\b|\byour order is confirmed\b/i.test(
+      text,
+    ) ||
+    /\border\b.{0,35}\b(?:kar diya|ho gaya|place kar diya)\b/i.test(text)
+  );
+}
+
+function isRomanizedHindi(text: string): boolean {
+  return /\b(?:aap|ap|kya|hai|hain|mujhe|chahiye|mangwao|kar|karo|do|nahi|nahin|mein|me|iske|badle|batao|dikhao|kuch|accha|acha|badhiya|bhookh?|khana)\b/i.test(
+    text,
+  );
+}
+
+function renderOrderPreview(
+  preview: PreviewOrderResult,
+  userMessage: string,
+): string {
+  const hinglish = isRomanizedHindi(userMessage);
+  const items = preview.items
+    .map(
+      (item) =>
+        `- x${item.qty} ${item.name} — ₹${item.line_total} (₹${item.unit_price} each)`,
+    )
+    .join("\n");
+  const extra = preview.requires_extra_confirmation
+    ? `\nAdditional confirmation required: ${preview.reasons.join(", ")}. The total is ₹${preview.total}; do you want to continue?`
+    : "\nShall I place this order?";
+  return (
+    `${hinglish ? "Order ka preview:" : "Order Preview:"}\n` +
+    `${hinglish ? "Restaurant" : "Restaurant"}: ${preview.restaurant.name}${preview.restaurant.flagged ? " (name sanitized)" : ""}\n` +
+    `${hinglish ? "Items" : "Items"}:\n${items}\n` +
+    `Total: ₹${preview.total}\nETA: ${preview.eta_minutes} minutes\n` +
+    `Delivery address: ${preview.delivery_address}${extra}`
+  );
+}
+
+function renderCartState(
+  cart: Awaited<ReturnType<typeof getCart>>,
+  userMessage: string,
+): string {
+  if (cart.items.length === 0) {
+    return isRomanizedHindi(userMessage)
+      ? "Maine koi item cart mein add nahi kiya hai, aur koi order place nahi hua."
+      : "No items have been added to your cart, and no order has been placed.";
+  }
+  const items = cart.items
+    .map((item) => `x${item.qty} ${item.name} — ₹${item.line_total}`)
+    .join("; ");
+  return `Your cart is at ${cart.restaurant?.name ?? "a restaurant"}: ${items}. Subtotal ₹${cart.subtotal}, ETA ${cart.eta_minutes} minutes. No order has been placed.`;
+}
+
+type PreviewToolResult = {
+  confirmation_id: string;
+  expires_at: string;
+  items: PreviewOrderResult["items"];
+  total: number;
+  eta_minutes: number;
+  max_total: number | null;
+  requires_extra_confirmation: boolean;
+  reasons: PreviewOrderResult["reasons"];
+};
+
+const previewToolResultSchema = z.object({
+  confirmation_id: z.string(),
+  expires_at: z.string(),
+  items: z.array(
+    z.object({
+      dish_id: z.string(),
+      name: z.string(),
+      veg_type: vegTypeSchema,
+      spice_level: z.number().int().min(0).max(5),
+      allergens: z.array(allergenSchema),
+      qty: z.number().int().positive(),
+      unit_price: z.number().int().nonnegative(),
+      line_total: z.number().int().nonnegative(),
+    }),
+  ),
+  total: z.number().int().nonnegative(),
+  eta_minutes: z.number().int().positive(),
+  max_total: z.number().int().positive().nullable(),
+  requires_extra_confirmation: z.boolean(),
+  reasons: z.array(
+    z.enum(["OVER_BUDGET", "OVER_2000", "OVER_REQUEST_CAP"]),
+  ),
+});
+
+function summarizePreview(preview: PreviewOrderResult): string {
+  const items = preview.items
+    .map((item) => `x${item.qty} ${item.name} · ₹${item.line_total}`)
+    .join(" | ");
+  const extra = preview.requires_extra_confirmation
+    ? `, EXTRA CONFIRMATION REQUIRED (${preview.reasons.join(", ")})`
+    : "";
+  return `Preview ready: ${items} · total ₹${preview.total}, ETA ${preview.eta_minutes} min${extra}.`;
+}
+
+async function hydrateToolPreview(
+  db: TwiggyDb,
+  userId: string,
+  result: PreviewToolResult,
+): Promise<PreviewOrderResult | null> {
+  const [cart, profile] = await Promise.all([
+    getCart(db, userId),
+    getProfile(db, userId),
+  ]);
+  if (
+    !cart.restaurant ||
+    cart.items.length !== result.items.length ||
+    result.items.some((item) => {
+      const cartItem = cart.items.find((candidate) => candidate.dish_id === item.dish_id);
+      return (
+        !cartItem ||
+        cartItem.qty !== item.qty ||
+        cartItem.unit_price !== item.unit_price
+      );
+    })
+  ) {
+    return null;
+  }
+
+  return previewOrderResultSchema.parse({
+    confirmation_id: result.confirmation_id,
+    restaurant: {
+      id: cart.restaurant.id,
+      name: cart.restaurant.name,
+      city: cart.restaurant.city,
+      is_open: cart.restaurant.is_open,
+      flagged: cart.restaurant.flagged,
+    },
+    items: result.items,
+    subtotal: result.total,
+    total: result.total,
+    eta_minutes: result.eta_minutes,
+    travel_minutes: cart.travel_minutes,
+    delivery_address: profile.address,
+    max_total: result.max_total,
+    requires_extra_confirmation: result.requires_extra_confirmation,
+    reasons: result.reasons,
+    expires_at: result.expires_at,
+  });
+}
+
+function parseRequestedMaxTotal(message: string): number | undefined {
+  const match = message.match(
+    /\b(?:under|below|less than|at most|budget(?: of)?)\s*(?:₹|rs\.?\s*)?(\d{2,6})\b/i,
+  );
+  const value = match?.[1] ? Number(match[1]) : undefined;
+  return value && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
 function hasSearchAnchor(input: unknown): boolean {
@@ -136,6 +353,8 @@ export interface RunGenieTurnOptions {
   now?: Date;
   rateLimit?: RateLimitConfig | false;
   enableFastPath?: boolean;
+  evaluationMode?: boolean;
+  providerFetch?: typeof fetch;
 }
 
 export interface TokenUsageSummary {
@@ -168,6 +387,12 @@ type HistoryMessage = {
 
 function isQuantityReference(message: string): boolean {
   return /\bmake it (?:\d+|one|two|three|four)\b/i.test(message);
+}
+
+function emptyCartQuantityQuestion(message: string): string {
+  const match = message.match(/\bmake it (\d+|one|two|three|four)\b/i);
+  const quantity = match?.[1]?.toLowerCase() ?? "two";
+  return `Which dish would you like ${quantity} of?`;
 }
 
 function getLastSearchSummary(history: HistoryMessage[]): string | null {
@@ -269,6 +494,8 @@ function summarizeEmptySearchForGenie(
     city?: unknown;
     restaurants?: unknown;
     diagnostics?: Record<string, unknown>;
+    safe_alternatives?: unknown;
+    query_match_type?: unknown;
   };
   if (
     !Array.isArray(result.restaurants) ||
@@ -279,31 +506,83 @@ function summarizeEmptySearchForGenie(
     return null;
   }
   const diagnostics = result.diagnostics;
-  const reasons = [
-    ["cuisine matches", "cuisine_matches"],
-    ["excluded by allergens", "hidden_by_allergen"],
-    ["excluded by diet", "hidden_by_diet"],
-    ["over price", "over_price"],
-    ["over ETA", "over_eta"],
-    ["spice mismatches", "spice_mismatch"],
-    ["closed", "closed"],
-  ]
-    .map(([label, key]) =>
-      typeof diagnostics[key!] === "number"
-        ? `${diagnostics[key!]} ${label}`
+  const diagnosticKeys = [
+    "restaurants_in_city_open",
+    "restaurants_matching_query",
+    "dishes_matching_query",
+    "removed_by_allergen",
+    "removed_by_diet",
+    "removed_by_price",
+    "removed_by_eta",
+    "removed_by_spice",
+    "removed_by_rating",
+    "removed_by_closed",
+  ];
+  const diagnosticCounts = diagnosticKeys
+    .map((key) =>
+      typeof diagnostics[key] === "number"
+        ? `${key}=${diagnostics[key]}`
         : null,
     )
-    .filter((reason): reason is string => reason !== null)
-    .join("; ");
+    .filter((value): value is string => value !== null);
   const cuisines = Array.isArray(diagnostics.available_cuisines_in_city)
     ? diagnostics.available_cuisines_in_city.filter(
         (cuisine): cuisine is string => typeof cuisine === "string",
       )
     : [];
-  const alternativeText =
-    cuisines.length > 0 ? ` Available cuisines: ${cuisines.join(", ")}.` : "";
+  const closestNames = Array.isArray(diagnostics.closest_restaurant_names)
+    ? diagnostics.closest_restaurant_names.filter(
+        (name): name is string => typeof name === "string",
+      )
+    : [];
+  if (closestNames.length > 0) {
+    diagnosticCounts.push(
+      `closest_restaurant_names=[${closestNames.join(", ")}]`,
+    );
+  }
+  const formattedDiagnostics = diagnosticCounts.join(", ");
+  const alternatives = Array.isArray(result.safe_alternatives)
+    ? result.safe_alternatives
+        .filter(
+          (alternative): alternative is Record<string, unknown> =>
+            typeof alternative === "object" && alternative !== null,
+        )
+        .map((alternative) => {
+          const name =
+            typeof alternative.dish_name === "string"
+              ? alternative.dish_name
+              : typeof alternative.dish_id === "string"
+                ? alternative.dish_id
+                : "dish";
+          const restaurant =
+            typeof alternative.restaurant_name === "string"
+              ? alternative.restaurant_name
+              : typeof alternative.restaurant_id === "string"
+                ? alternative.restaurant_id
+                : "restaurant";
+          const price =
+            typeof alternative.price === "number"
+              ? ` ₹${alternative.price}`
+              : "";
+          const eta =
+            typeof alternative.eta_minutes === "number"
+              ? ` ${alternative.eta_minutes}m`
+              : "";
+          return `${name} at ${restaurant}${price}${eta}`;
+        })
+        .join("; ")
+    : "";
+  const alternativeSummary = alternatives
+    ? ` Verified safe alternatives: ${alternatives}.`
+    : "";
   const city = typeof result.city === "string" ? result.city : "your city";
-  return `Found 0 restaurant(s) in ${city}. Why no matches: ${reasons || "no safe items matched the filters"}.${alternativeText}`;
+  const matchType =
+    typeof result.query_match_type === "string"
+      ? result.query_match_type
+      : typeof diagnostics.query_match_type === "string"
+        ? diagnostics.query_match_type
+        : "none";
+  return `Found 0 restaurant(s) in ${city} (query_match_type=${matchType}). Diagnostics: ${formattedDiagnostics}. Available cuisines: ${cuisines.join(", ") || "none"}.${alternativeSummary}`;
 }
 
 function buildDeterministicFallbackReply(
@@ -325,26 +604,44 @@ function buildDeterministicFallbackReply(
     );
   if (lastSearch) {
       const searchResult = lastSearch.output_summary.match(
-        /^Found (\d+) restaurant\(s\) in ([^.]+?)(?: \(showing \d+; hidden_for_safety: [^)]+\))?\.\s*(.*)$/s,
+        /^Found (\d+) restaurant\(s\) in ([^.]+?)\.\s*(.*)$/s,
       );
       if (searchResult) {
         const countText = searchResult[1] ?? "0";
-        const city = searchResult[2] ?? "your city";
+        const city = (searchResult[2] ?? "your city").replace(
+          /\s+\(query_match_type=[^)]+\)$/,
+          "",
+        );
         const rawRows = searchResult[3] ?? "";
         const count = Number(countText);
         if (count === 0) {
-          const reasons = rawRows.replace(/^Why no matches:\s*/i, "");
+          const alternatives = rawRows.match(
+            /Verified safe alternatives:\s*([^.]+)/i,
+          )?.[1];
           const cuisines = rawRows.match(/Available cuisines:\s*([^.]+)/i)?.[1];
-          const reasonText = reasons
-            .split(" Available cuisines:")[0]
-            ?.replace(/\.$/, "");
-          const explanation = reasonText ? ` ${reasonText}.` : "";
-          const alternative = cuisines
-            ? ` Available cuisines include ${cuisines.trim()}.`
+          const diagnosticText = rawRows.match(/Diagnostics:\s*([^.]+)/i)?.[1];
+          const actualRemovals = diagnosticText
+            ?.split(", ")
+            .filter((entry) => {
+              const match = entry.match(
+                /^(removed_by_(?:allergen|diet|price|eta|spice|rating|closed))=(\d+)$/,
+              );
+              return match?.[2] !== undefined && Number(match[2]) > 0;
+            })
+            .join(", ");
+          const explanation = actualRemovals
+            ? ` Filters removed matching candidates: ${actualRemovals}.`
             : "";
-          return `I couldn't find a match in ${city}.${explanation}${alternative} Would you like to try a different filter?`;
+          if (alternatives) {
+            return `I couldn't find an exact match in ${city}.${explanation} Verified safe options: ${alternatives}. Would you like one of these?`;
+          }
+          const available = cuisines && cuisines !== "none"
+            ? ` Available cuisines are ${cuisines.trim()}.`
+            : "";
+          return `I couldn't find a safe match in ${city}.${explanation}${available} Would you like to try a different filter?`;
         }
-        const rows = rawRows
+        const listing = rawRows.replace(/^Diagnostics:.*?\.\s*/s, "");
+        const rows = listing
           .split(" | ")
           .map((row) => row.replace(/^R\d+\s/, "").replace(/\[D\d+\]\s/g, ""))
           .join("; ");
@@ -403,6 +700,11 @@ export function buildGenieTools(params: {
   previousAssistantMessage: string | null;
   recordedToolCalls: PersistedToolCall[];
   onToolCallEvent?: (record: PersistedToolCall) => void;
+  onSuccessfulPreview?: (result: PreviewToolResult, callIndex: number) => void;
+  onNamedRestaurantResult?: (
+    matchType: "restaurant_name_exact" | "restaurant_name_partial" | "cuisine" | "dish" | "none",
+    closestNames: string[],
+  ) => void;
   now: () => Date;
 }): ToolSet {
   const {
@@ -415,10 +717,21 @@ export function buildGenieTools(params: {
     previousAssistantMessage,
     recordedToolCalls,
     onToolCallEvent,
+    onSuccessfulPreview,
+    onNamedRestaurantResult,
     now,
   } = params;
 
   let previewedInThisTurn = false;
+  const namedRestaurant = extractNamedRestaurant(currentUserMessage);
+  let namedRestaurantMatch:
+    | "restaurant_name_exact"
+    | "restaurant_name_partial"
+    | "cuisine"
+    | "dish"
+    | "none"
+    | null = null;
+  let closestRestaurantNames: string[] = [];
   const toolSet: ToolSet = {};
   const allowCartActions = hasExplicitCartIntent(currentUserMessage);
   const allowCartEdits = hasExplicitCartEditIntent(currentUserMessage);
@@ -441,7 +754,7 @@ export function buildGenieTools(params: {
     }
 
     toolSet[typedDef.name] = tool({
-    description: getGenieToolDescription(typedDef.name),
+      description: getGenieToolDescription(typedDef.name),
       inputSchema: getGenieToolInputSchema(
         typedDef.name,
         typedDef.inputSchema,
@@ -461,6 +774,34 @@ export function buildGenieTools(params: {
               400,
               "SEARCH_ANCHOR_REQUIRED",
               "Ask the user which dish, cuisine, or filter they want before searching.",
+            ),
+          );
+        } else if (
+          typedDef.name === "add_to_cart" &&
+          isQuantityReference(currentUserMessage) &&
+          (await getCart(db, userId)).items.length === 0
+        ) {
+          envelope = mapToolError(
+            new AppError(
+              409,
+              "EMPTY_CART_QUANTITY_CLARIFICATION",
+              `The cart is empty. Ask exactly one question: ${emptyCartQuantityQuestion(currentUserMessage)}`,
+            ),
+          );
+        } else if (
+          namedRestaurant &&
+          isCartMutatingTool(typedDef.name) &&
+          namedRestaurantMatch !== "restaurant_name_exact"
+        ) {
+          const closest =
+            closestRestaurantNames.length > 0
+              ? ` Closest names from search: ${closestRestaurantNames.join(", ")}.`
+              : " Search returned no close restaurant names.";
+          envelope = mapToolError(
+            new AppError(
+              404,
+              "NAMED_RESTAURANT_NOT_FOUND",
+              `The requested restaurant "${namedRestaurant}" was not found as an exact match. Do not change the cart.${closest} Ask the user which restaurant they want.`,
             ),
           );
         } else if (typedDef.name === "place_order") {
@@ -498,25 +839,94 @@ export function buildGenieTools(params: {
           envelope = await runTwiggyTool(typedDef, db, userId, rawInput);
 
           if (!envelope.isError) {
-            if (typedDef.name === "preview_order") {
-              const sc = envelope.structuredContent as {
-                confirmation_id: string;
-                requires_extra_confirmation: boolean;
-              };
-              const setAt = now();
-              previewedInThisTurn = true;
-              gateState.pendingConfirmationId = sc.confirmation_id;
-              gateState.pendingRequiresExtra = sc.requires_extra_confirmation;
-              gateState.pendingExtraPrompted = false;
-              gateState.pendingSetAt = setAt;
-              await setPendingConfirmation(
-                db,
-                userId,
-                conversationId,
-                sc.confirmation_id,
-                sc.requires_extra_confirmation,
-                setAt,
+            if (typedDef.name === "search_restaurants" && namedRestaurant) {
+              const parsedSearchInput = typedDef.inputSchema.safeParse(
+                rawInput ?? {},
               );
+              const query =
+                parsedSearchInput.success &&
+                typeof parsedSearchInput.data === "object" &&
+                parsedSearchInput.data !== null &&
+                "query" in parsedSearchInput.data
+                  ? parsedSearchInput.data.query
+                  : undefined;
+              const searchOutput = z
+                .object({
+                  query_match_type: z.enum([
+                    "restaurant_name_exact",
+                    "restaurant_name_partial",
+                    "cuisine",
+                    "dish",
+                    "none",
+                  ]),
+                  restaurants: z.array(
+                    z.object({ name: z.string() }).passthrough(),
+                  ),
+                  diagnostics: z
+                    .object({
+                      closest_restaurant_names: z.array(z.string()).default([]),
+                    })
+                    .passthrough()
+                    .optional(),
+                })
+                .passthrough()
+                .safeParse(envelope.structuredContent);
+              if (searchOutput.success) {
+                const searchIsForNamedRestaurant =
+                  searchReferencesNamedRestaurant(query, namedRestaurant);
+                const exactRequestedName = searchOutput.data.restaurants.some(
+                  (restaurant) =>
+                    normalizeRestaurantName(restaurant.name) ===
+                    normalizeRestaurantName(namedRestaurant),
+                );
+                namedRestaurantMatch = exactRequestedName
+                  ? "restaurant_name_exact"
+                  : searchIsForNamedRestaurant &&
+                      searchOutput.data.query_match_type !== "none"
+                    ? "restaurant_name_partial"
+                    : "none";
+                closestRestaurantNames = searchIsForNamedRestaurant
+                  ? [
+                      ...new Set([
+                        ...searchOutput.data.restaurants.map(
+                          (restaurant) => restaurant.name,
+                        ),
+                        ...(searchOutput.data.diagnostics
+                          ?.closest_restaurant_names ?? []),
+                      ]),
+                    ].slice(0, 3)
+                  : [];
+                onNamedRestaurantResult?.(
+                  namedRestaurantMatch,
+                  closestRestaurantNames,
+                );
+              }
+            }
+            if (typedDef.name === "preview_order") {
+              const parsedPreview = previewToolResultSchema.safeParse(
+                envelope.structuredContent,
+              );
+              if (!parsedPreview.success) {
+                envelope = mapToolError(parsedPreview.error);
+              } else {
+                const sc = parsedPreview.data;
+                onSuccessfulPreview?.(sc, recordedToolCalls.length);
+                const setAt = now();
+                previewedInThisTurn = true;
+                gateState.pendingConfirmationId = sc.confirmation_id;
+                gateState.pendingRequiresExtra =
+                  sc.requires_extra_confirmation;
+                gateState.pendingExtraPrompted = false;
+                gateState.pendingSetAt = setAt;
+                await setPendingConfirmation(
+                  db,
+                  userId,
+                  conversationId,
+                  sc.confirmation_id,
+                  sc.requires_extra_confirmation,
+                  setAt,
+                );
+              }
             } else if (isCartMutatingTool(typedDef.name)) {
               gateState.pendingConfirmationId = null;
               gateState.pendingRequiresExtra = false;
@@ -561,6 +971,9 @@ export async function runGenieTurn(
   }
 
   const profile = await getProfile(db, userId);
+  const cartAtTurnStart = await getCart(db, userId);
+  const clarifyEmptyCartQuantity =
+    isQuantityReference(message) && cartAtTurnStart.items.length === 0;
   const conversation = await getOrCreateConversation(
     db,
     userId,
@@ -602,6 +1015,87 @@ export async function runGenieTurn(
     (gateState.pendingExtraPrompted &&
       previousAssistantMessage !== null &&
       isExtraConfirmationQuestion(previousAssistantMessage));
+
+  // Vague-request gate: on the FIRST user turn of a conversation with an empty cart
+  // and no pending confirmation, clarify directly in code with no LLM/tool calls.
+  if (
+    priorHistory.messages.length === 0 &&
+    cartAtTurnStart.items.length === 0 &&
+    !hasPriorPending &&
+    !affirmative.isAffirmative
+  ) {
+    const cityVocab = await getCityCatalogVocabulary(db, profile.city);
+    if (isVagueFirstTurnMessage(message, cityVocab)) {
+      const assistantText = formatVagueClarificationQuestion(
+        cityVocab.availableCuisines,
+        isRomanizedHindi(message),
+      );
+      let resolveCompletion!: (
+        value: Awaited<GenieTurnResult["completion"]>,
+      ) => void;
+      let rejectCompletion!: (reason: unknown) => void;
+      const completion = new Promise<Awaited<GenieTurnResult["completion"]>>(
+        (resolve, reject) => {
+          resolveCompletion = resolve;
+          rejectCompletion = reject;
+        },
+      );
+      void completion.catch(() => {});
+
+      const stream = createUIMessageStream({
+        execute: async ({ writer }) => {
+          const textId = `txt_vague_${Date.now()}`;
+          writer.write({
+            type: "data-conversation",
+            data: { conversationId: conversation.id },
+          });
+          writer.write({
+            type: "data-provider",
+            data: {
+              provider: "deterministic",
+              model: "vague-request-clarification",
+              fallbackUsed: false,
+            },
+          });
+          writer.write({ type: "text-start", id: textId });
+          writer.write({ type: "text-delta", id: textId, delta: assistantText });
+          writer.write({ type: "text-end", id: textId });
+
+          await saveChatMessage(db, {
+            conversationId: conversation.id,
+            userId,
+            role: "assistant",
+            content: assistantText,
+            toolCalls: null,
+            provider: "deterministic",
+            model: "vague-request-clarification",
+          });
+
+          resolveCompletion({
+            assistantText,
+            toolCalls: [],
+            pendingConfirmationId: gateState.pendingConfirmationId,
+            pendingRequiresExtra: gateState.pendingRequiresExtra,
+            usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+            provider: "deterministic",
+            model: "vague-request-clarification",
+            fallbackUsed: false,
+          });
+        },
+        onError: (err) => {
+          rejectCompletion(err);
+          return err instanceof AppError ? err.message : "An error occurred.";
+        },
+      });
+
+      return {
+        conversationId: conversation.id,
+        stream,
+        usedFastPath: true,
+        completion,
+      };
+    }
+  }
 
   if (
     enableFastPath &&
@@ -726,14 +1220,14 @@ export async function runGenieTurn(
         ? { provider: options.providerName, model: options.modelId }
         : undefined,
     );
-    primaryModel = createLanguageModel(primaryConfig);
+    primaryModel = createLanguageModel(primaryConfig, options.providerFetch);
     primaryProvider = primaryConfig.provider;
     primaryModelId = primaryConfig.modelId;
 
     if (!fallbackModel) {
       const fbConfig = resolveFallbackLlmConfig(primaryConfig.provider);
       if (fbConfig) {
-        fallbackModel = createLanguageModel(fbConfig);
+        fallbackModel = createLanguageModel(fbConfig, options.providerFetch);
         fallbackProvider = fbConfig.provider;
         fallbackModelId = fbConfig.modelId;
       }
@@ -746,6 +1240,19 @@ export async function runGenieTurn(
     { role: "user", content: message },
   ], message);
   const recordedToolCalls: PersistedToolCall[] = [];
+  let lastSuccessfulPreview: {
+    result: PreviewToolResult;
+    callIndex: number;
+  } | null = null;
+  const namedRestaurant = extractNamedRestaurant(message);
+  let namedRestaurantMatch:
+    | "restaurant_name_exact"
+    | "restaurant_name_partial"
+    | "cuisine"
+    | "dish"
+    | "none"
+    | null = null;
+  let namedRestaurantClosestNames: string[] = [];
 
   let resolveCompletion!: (
     value: Awaited<GenieTurnResult["completion"]>,
@@ -778,6 +1285,13 @@ export async function runGenieTurn(
           recordedToolCalls,
           onToolCallEvent: (record) => {
             writer.write({ type: "data-tool-call", data: record });
+          },
+          onSuccessfulPreview: (result, callIndex) => {
+            lastSuccessfulPreview = { result, callIndex };
+          },
+          onNamedRestaurantResult: (matchType, closestNames) => {
+            namedRestaurantMatch = matchType;
+            namedRestaurantClosestNames = closestNames;
           },
           now: () => options.now ?? new Date(),
         });
@@ -821,33 +1335,6 @@ export async function runGenieTurn(
               streamError = error;
             },
           });
-          const uiStreamReader = result.toUIMessageStream().getReader();
-          writer.merge(new ReadableStream({
-            async pull(controller) {
-              while (true) {
-                try {
-                  const { done, value } = await uiStreamReader.read();
-                  if (done) {
-                    controller.close();
-                    return;
-                  }
-                  if (value.type === "error") {
-                    streamError ??= new Error(value.errorText);
-                    continue;
-                  }
-                  controller.enqueue(value);
-                  return;
-                } catch (error) {
-                  streamError ??= error;
-                  controller.close();
-                  return;
-                }
-              }
-            },
-            cancel(reason) {
-              return uiStreamReader.cancel(reason);
-            },
-          }));
           const [text, usage] = await Promise.all([
             result.text,
             Promise.resolve(result.totalUsage).catch(() => undefined),
@@ -869,6 +1356,9 @@ export async function runGenieTurn(
             isQuotaOrServerError(streamErr)
           ) {
             if (contextEstimate.total > FALLBACK_INPUT_TOKEN_BUDGET) {
+              if (options.evaluationMode) {
+                throw new LlmProviderRequestError(streamErr);
+              }
               console.warn(
                 `[genie] fallback skipped: estimated input ${contextEstimate.total} exceeds ${FALLBACK_INPUT_TOKEN_BUDGET} tokens.`,
               );
@@ -891,6 +1381,9 @@ export async function runGenieTurn(
                 assistantText = out.text;
                 totalUsage = out.usage;
               } catch (fallbackError) {
+                if (options.evaluationMode) {
+                  throw new LlmProviderRequestError(fallbackError);
+                }
                 console.warn(
                   `[genie] fallback provider failed (${fallbackError instanceof Error ? fallbackError.name : "unknown error"}); returning busy message.`,
                 );
@@ -900,6 +1393,9 @@ export async function runGenieTurn(
               }
             }
           } else if (recordedToolCalls.length === 0) {
+            if (options.evaluationMode) {
+              throw new LlmProviderRequestError(streamErr);
+            }
             console.warn("[genie] provider unavailable; returning busy message.");
             activeProvider = "deterministic";
             activeModelId = "busy-fallback";
@@ -948,12 +1444,20 @@ export async function runGenieTurn(
               inputTokens += extra.totalUsage?.inputTokens ?? 0;
               outputTokens += extra.totalUsage?.outputTokens ?? 0;
             } catch (recoverError) {
+              if (options.evaluationMode) {
+                throw new LlmProviderRequestError(recoverError);
+              }
               console.warn(
                 `[genie] final-text generation failed (${recoverError instanceof Error ? recoverError.name : "unknown error"}); using deterministic reply.`,
               );
             }
           }
 
+          if (options.evaluationMode && !recovered) {
+            throw new LlmProviderRequestError(
+              new Error("No output generated after final-text recovery"),
+            );
+          }
           assistantText = recovered || buildDeterministicFallbackReply(recordedToolCalls);
           if (!recovered) {
             activeProvider = "deterministic";
@@ -962,14 +1466,165 @@ export async function runGenieTurn(
               : "busy-fallback";
           }
 
-          const fallbackId = `txt_recover_${Date.now()}`;
-          writer.write({ type: "text-start", id: fallbackId });
-          writer.write({
-            type: "text-delta",
-            id: fallbackId,
-            delta: assistantText,
-          });
-          writer.write({ type: "text-end", id: fallbackId });
+        }
+
+        const successfulPlaceOrder = recordedToolCalls.some(
+          (call) => call.name === "place_order" && !call.is_error,
+        );
+        const lastCartMutationIndex = recordedToolCalls.reduce(
+          (lastIndex, call, index) =>
+            isCartMutatingTool(call.name) && !call.is_error
+              ? index
+              : lastIndex,
+          -1,
+        );
+        const previewIsCurrent =
+          lastSuccessfulPreview !== null &&
+          lastSuccessfulPreview.callIndex > lastCartMutationIndex;
+        let verifiedPreview = previewIsCurrent && lastSuccessfulPreview
+          ? await hydrateToolPreview(db, userId, lastSuccessfulPreview.result)
+          : null;
+
+        const appendGeneratedPreview = async (): Promise<PreviewOrderResult | null> => {
+          const cart = await getCart(db, userId);
+          if (cart.items.length === 0) return null;
+          const startedAt = Date.now();
+          const maxTotal =
+            lastSuccessfulPreview?.result.max_total ??
+            parseRequestedMaxTotal(message);
+          try {
+            const preview = await previewOrder(db, userId, {
+              ...(maxTotal !== undefined ? { maxTotal } : {}),
+              now: options.now ?? new Date(),
+            });
+            const parsedSummary = previewToolResultSchema.parse({
+              confirmation_id: preview.confirmation_id,
+              expires_at: preview.expires_at,
+              items: preview.items,
+              total: preview.total,
+              eta_minutes: preview.eta_minutes,
+              max_total: preview.max_total,
+              requires_extra_confirmation:
+                preview.requires_extra_confirmation,
+              reasons: preview.reasons,
+            });
+            const record: PersistedToolCall = {
+              name: "preview_order",
+              input: maxTotal !== undefined ? { max_total: maxTotal } : {},
+              output_summary: summarizePreview(preview),
+              duration_ms: Math.max(0, Date.now() - startedAt),
+              is_error: false,
+            };
+            const setAt = options.now ?? new Date();
+            gateState.pendingConfirmationId = preview.confirmation_id;
+            gateState.pendingRequiresExtra =
+              preview.requires_extra_confirmation;
+            gateState.pendingExtraPrompted = false;
+            gateState.pendingSetAt = setAt;
+            await setPendingConfirmation(
+              db,
+              userId,
+              conversation.id,
+              preview.confirmation_id,
+              preview.requires_extra_confirmation,
+              setAt,
+            );
+            recordedToolCalls.push(record);
+            writer.write({ type: "data-tool-call", data: record });
+            lastSuccessfulPreview = {
+              result: parsedSummary,
+              callIndex: recordedToolCalls.length - 1,
+            };
+            return preview;
+          } catch (error) {
+            const mapped = mapToolError(error);
+            const record: PersistedToolCall = {
+              name: "preview_order",
+              input: maxTotal !== undefined ? { max_total: maxTotal } : {},
+              output_summary: mapped.content[0]?.text ?? "Preview failed.",
+              duration_ms: Math.max(0, Date.now() - startedAt),
+              is_error: true,
+            };
+            recordedToolCalls.push(record);
+            writer.write({ type: "data-tool-call", data: record });
+            console.warn(
+              `[genie] code-verified preview failed (${record.output_summary}).`,
+            );
+            return null;
+          }
+        };
+
+        const originalClaimedPreview = claimsOrderPreview(assistantText);
+        const originalClaimedOrder = claimsOrderPlaced(assistantText);
+        const hasSuccessfulCartMutation = recordedToolCalls.some(
+          (call) => isCartMutatingTool(call.name) && !call.is_error,
+        );
+        if (
+          !successfulPlaceOrder &&
+          claimsCartMutation(assistantText) &&
+          !hasSuccessfulCartMutation
+        ) {
+          let correctedText = "";
+          try {
+            const correction = streamText({
+              model: activeModel,
+              system:
+                `${system}\nCorrection: do not claim that any cart or order action happened unless the tool record proves it. No tools are available. State only the actual cart state and ask at most one necessary question.`,
+              messages: [
+                ...modelMessages,
+                { role: "assistant", content: assistantText },
+                {
+                  role: "user",
+                  content:
+                    "Correct the previous reply so it does not claim an unperformed cart or order change.",
+                },
+              ],
+              maxRetries: 0,
+              ...(fallbackUsed
+                ? { maxOutputTokens: FALLBACK_MAX_OUTPUT_TOKENS }
+                : {}),
+            });
+            const [corrected, correctionUsage] = await Promise.all([
+              correction.text,
+              Promise.resolve(correction.totalUsage).catch(() => undefined),
+            ]);
+            correctedText = (corrected ?? "").trim();
+            inputTokens += correctionUsage?.inputTokens ?? 0;
+            outputTokens += correctionUsage?.outputTokens ?? 0;
+          } catch (error) {
+            console.warn(
+              `[genie] cart-claim correction failed (${error instanceof Error ? error.name : "unknown error"}); using verified cart state.`,
+            );
+          }
+
+          if (
+            correctedText &&
+            !claimsCartMutation(correctedText) &&
+            !claimsOrderPlaced(correctedText) &&
+            !claimsOrderPreview(correctedText)
+          ) {
+            assistantText = correctedText;
+          } else {
+            assistantText = renderCartState(await getCart(db, userId), message);
+            activeProvider = "deterministic";
+            activeModelId = "verified-cart-state";
+          }
+        }
+
+        const shouldShowPreview =
+          !successfulPlaceOrder &&
+          (Boolean(lastSuccessfulPreview) ||
+            originalClaimedPreview ||
+            originalClaimedOrder ||
+            claimsOrderPreview(assistantText) ||
+            claimsOrderPlaced(assistantText));
+        if (shouldShowPreview) {
+          verifiedPreview ??= await appendGeneratedPreview();
+          if (verifiedPreview) {
+            assistantText = renderOrderPreview(verifiedPreview, message);
+          } else {
+            assistantText = renderCartState(await getCart(db, userId), message);
+          }
         }
 
         const usage: TokenUsageSummary = {
@@ -983,6 +1638,30 @@ export async function runGenieTurn(
           activeProvider = "deterministic";
           activeModelId = "busy-fallback";
         }
+        if (clarifyEmptyCartQuantity) {
+          assistantText = emptyCartQuantityQuestion(message);
+          activeProvider = "deterministic";
+          activeModelId = "quantity-clarification";
+        }
+        if (
+          namedRestaurant &&
+          namedRestaurantMatch !== null &&
+          namedRestaurantMatch !== "restaurant_name_exact"
+        ) {
+          const closest =
+            namedRestaurantClosestNames.length > 0
+              ? namedRestaurantClosestNames.join(", ")
+              : "no close restaurant names were found";
+          assistantText = isRomanizedHindi(message)
+            ? `"${namedRestaurant}" exact match nahi mila. Closest names: ${closest}. Aap kaunsa restaurant chahenge?`
+            : `"${namedRestaurant}" was not found as an exact restaurant match. Closest names: ${closest}. Which restaurant would you like?`;
+          activeProvider = "deterministic";
+          activeModelId = "named-restaurant-clarification";
+        }
+        const textId = `txt_verified_${Date.now()}`;
+        writer.write({ type: "text-start", id: textId });
+        writer.write({ type: "text-delta", id: textId, delta: assistantText });
+        writer.write({ type: "text-end", id: textId });
         writer.write({
           type: "data-provider",
           data: {

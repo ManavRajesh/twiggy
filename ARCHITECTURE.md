@@ -60,6 +60,18 @@ REST, MCP, and Genie are separate entry points into the same commerce behavior. 
 
 Genie follows a **concrete-anchor rule**: a dish, cuisine, or concrete filter such as spice, price, or ETA permits a search. Taste words alone—“nice”, “good”, “something”, or “surprise me”—do not; Genie asks one clarifying question and makes no cart change. A recommendation is read-only until the user explicitly asks for a cart action.
 
+### Ask versus Act Decision Split
+
+- **Decided in code (before or instead of the LLM):**
+  - **Vague request on the first turn** (`cart` empty, no pending confirmation): returns a single-sentence, single-`?` clarifying question with up to 3 real cuisines from the user's city, no tool calls, recorded as `deterministic/vague-request-clarification`.
+  - **Named restaurant not found**: blocks cart mutations when the search is not an exact restaurant-name match and returns up to 3 closest restaurant names with one clarifying question (`deterministic/named-restaurant-clarification`).
+  - **Quantity reference with empty cart** (e.g. `"make it two"`): blocks `add_to_cart` and asks which dish the user wants (`deterministic/quantity-clarification`).
+  - **Plain affirmative with a prior pending confirmation**: fast-paths `place_order` through the core without invoking the LLM (`fast-path/deterministic`).
+- **Checked in code after the model responds:**
+  - **Claims verifier**: rejects unsupported cart-mutation claims when no cart-mutating tool succeeded, correcting or falling back to verified cart state (`deterministic/verified-cart-state`).
+  - **Preview guarantee**: whenever a turn created a preview or the reply claims an order/preview was prepared, renders the authoritative order preview (items, prices, total, ETA, fixed profile address, and extra-confirmation prompt) from the DB confirmation.
+- **Model judgment:** everything else is decided by the LLM guided by the prompt's concrete-anchor rule (with no exploratory tool calls before asking a clarifying question, single sentence, single `?`).
+
 The confirmation ID deliberately lives in code, not in the model's authority. The commerce core creates it and enforces that it is valid, unexpired, unused, and bound to the current cart hash. The Genie gate separately binds it to the conversation and requires a matching ID, a preview in an earlier turn, and the user's explicit affirmative in a later turn. High-value or over-limit orders require a further question and a fresh affirmative. This divides responsibility: the core protects commerce state, while the gate verifies conversational intent.
 
 ## Guardrail Layers

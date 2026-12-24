@@ -19,6 +19,11 @@ export const MODEL_PRICING_USD_PER_1M: Record<string, ModelPricing> = {
     outputPerMillionUsd: 0.4,
     note: "Google AI Studio list price estimate (free tier actual cost: $0.00)",
   },
+  "gemini-3.5-flash-lite": {
+    inputPerMillionUsd: 0.3,
+    outputPerMillionUsd: 2.5,
+    note: "Google AI Studio Standard paid-tier list price; free-tier eligibility varies (https://ai.google.dev/gemini-api/docs/pricing)",
+  },
   "gemini-3.8-flash": {
     inputPerMillionUsd: 0.75,
     outputPerMillionUsd: 3.75,
@@ -34,6 +39,8 @@ export const MODEL_PRICING_USD_PER_1M: Record<string, ModelPricing> = {
     outputPerMillionUsd: 0.36,
     note: "Groq list price estimate (free tier actual cost: $0.00)",
   },
+  // TODO: Add "openai/gpt-oss-120b" once verified from Groq's official pricing page.
+  // Until configured, eval reports print "price not configured" instead of $0.
 };
 
 export function estimateCostUsd(

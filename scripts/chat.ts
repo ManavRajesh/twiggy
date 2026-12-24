@@ -2,15 +2,13 @@ import "dotenv/config";
 import readline from "node:readline";
 import { stdin as input, stdout as output } from "node:process";
 import { PGlite } from "@electric-sql/pglite";
-import { drizzle } from "drizzle-orm/pglite";
-import { readdir, readFile } from "node:fs/promises";
-import path from "node:path";
 import { runGenieTurn } from "../src/core/agent/genie";
 import { resolveLlmConfig } from "../src/core/agent/provider";
 import { signupUser } from "../src/core/auth/service";
 import { allergenSchema, dietSchema } from "../src/core/data/schemas";
 import { normalizeAllergens } from "../src/core/domain/allergens";
-import { getDb, schema, type TwiggyDb } from "../src/db";
+import { getDb, type TwiggyDb } from "../src/db";
+import { createMigratedPgliteDb } from "../src/db/pglite";
 import { seedCatalog } from "../src/db/seed";
 
 function parseArgs(argv: string[]) {
@@ -34,20 +32,7 @@ async function openDatabase(): Promise<{ db: TwiggyDb; close: () => Promise<void
 
   console.log("[chat-cli] DATABASE_URL unset; booting in-memory PGlite with seeded catalog.");
   const pglite = new PGlite();
-  const migrationsDir = path.resolve(process.cwd(), "drizzle");
-  const files = (await readdir(migrationsDir))
-    .filter((f) => f.endsWith(".sql"))
-    .sort();
-  for (const file of files) {
-    const sqlText = await readFile(path.join(migrationsDir, file), "utf8");
-    for (const stmt of sqlText
-      .split("--> statement-breakpoint")
-      .map((s) => s.trim())
-      .filter(Boolean)) {
-      await pglite.exec(stmt);
-    }
-  }
-  const db = drizzle(pglite, { schema }) as unknown as TwiggyDb;
+  const db = await createMigratedPgliteDb(pglite);
   await seedCatalog(db);
   return {
     db,

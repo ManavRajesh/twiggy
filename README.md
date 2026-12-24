@@ -93,12 +93,27 @@ The eight required commerce tools are `search_restaurants`, `get_menu`, `add_to_
 npm ci
 cp .env.example .env
 # Set DATABASE_URL and real provider credentials before running the app.
-npm run db:push
+npm run db:migrate
 npm run db:seed
 npm run dev
 npm run check                 # lint, typecheck, and tests
 npm run build
 ```
+
+Apply committed migrations to the production database before every deployment
+(or as a deployment release step):
+
+```bash
+DATABASE_URL="$PRODUCTION_DATABASE_URL" npm run db:migrate
+```
+
+After deployment, `/api/health` reports `schema.migrationsApplied` and
+`schema.upToDate`; deploy only when `upToDate` is `true`. Do not use
+`drizzle-kit push` for production schema changes.
+For a database created by the former `db:push` workflow, `db:migrate` records a
+baseline only after the existing tables, columns, types, and nullability match
+a known migration snapshot; unknown layouts stop before application schema is
+changed.
 
 To smoke-test MCP against a local production server, run `npm run build`, start `npm run start -- --port 3000`, then run:
 
@@ -106,7 +121,7 @@ To smoke-test MCP against a local production server, run `npm run build`, start 
 BASE_URL=http://127.0.0.1:3000 npm run mcp:smoke
 ```
 
-Run a short eval with `npm run eval -- --limit 3`. The default run covers all 40 intents. For a single-provider Gemini run, use `npm run eval -- --provider google --model gemini-3.8-flash --no-fallback`; set `GEMINI_API_KEY` in `.env` first. A chat session can be started with, for example:
+Run a short eval with `npm run eval -- --limit 3`. The default run covers all 40 intents. For a single-provider Gemini run, use `npm run eval -- --provider google --model gemini-3.8-flash --no-fallback`; set `GEMINI_API_KEY` in `.env` first. When configuring a Groq fallback on quota/5xx errors, set `LLM_FALLBACK_PROVIDER=groq` and `LLM_FALLBACK_MODEL=openai/gpt-oss-120b` (default Groq model in `provider.ts`; `llama-3.3-70b-versatile` returns `model_not_found` on this key). A chat session can be started with, for example:
 
 ```bash
 npm run chat -- --diet veg --allergens peanut --city Bengaluru --budget 400
@@ -116,9 +131,11 @@ npm run chat -- --diet veg --allergens peanut --city Bengaluru --budget 400
 
 Numbers below are copied from [`evals/results.md`](evals/results.md).
 
-| Latest saved run | Success (non-infra) | Success (all 40) | Infra errors | Constraint-violating intents | Avg. tool calls | Avg. input tokens | Latency p50 / p95 |
+| Provider | Success (non-infra) | Success (all 40) | Infra errors | Constraint-violating intents | Avg. tool calls | Avg. input tokens | Latency p50 / p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `deterministic/busy-fallback`, `deterministic/tool-summary` | 21/40 (52.5%) | 21/40 (52.5%) | 0 | 1 (confirmation) | 0.15 | 197 | 492 / 677,857 ms |
+
+Some eval intents are satisfied by deterministic code-level behaviours rather than the LLM—such as `deterministic/vague-request-clarification` (first-turn vague requests with an empty cart), `deterministic/named-restaurant-clarification`, `deterministic/quantity-clarification`, and `fast-path/deterministic` (plain affirmative confirming a prior preview). The **Provider** column records which path answered each turn.
 
 The latest saved run did **not** complete with a live LLM: the results identify only deterministic fallback providers and report zero input tokens for most intents. Do not treat its success or latency scores as Gemini performance. The exact per-intent details are in `evals/results.md`; a production-model run is still pending quota confirmation.
 
