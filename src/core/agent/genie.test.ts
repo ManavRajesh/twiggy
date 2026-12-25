@@ -1234,7 +1234,7 @@ describe("Genie agent backend and code-enforced order gate", () => {
       const d2 = await drainTurn(t2);
       expect(d2.result.assistantText.length).toBeGreaterThan(0);
       expect(d2.result.assistantText).toContain("I couldn't find an exact match in");
-      expect(d2.result.assistantText).toContain("Verified safe options:");
+      expect(d2.result.assistantText).toContain("Here are a few safe options:");
       expect(d2.result.toolCalls[0]?.output_summary).toContain(
         "removed_by_allergen=0",
       );
@@ -1720,5 +1720,437 @@ describe("Genie agent backend and code-enforced order gate", () => {
     if (expectedTotal > 2000) {
       expect(done.result.assistantText).toContain("OVER_2000");
     }
+  });
+
+  it("runs preview_order in code when model asks 'Would you like to place this order?' without preview", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "preview-guarantee-live@example.com",
+      password: "password-12345",
+      name: "Preview Guarantee Live",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    const matches = await searchRestaurants(ctx.db, user.user.id, {
+      query: "dosa",
+      veg: true,
+      limit: 1,
+    });
+    const dish = matches.restaurants[0]?.matching_dishes[0];
+    expect(dish).toBeDefined();
+    await addItem(ctx.db, user.user.id, { dishId: dish!.id, qty: 1 });
+
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "show me my dosa order",
+      model: createScriptedModel([
+        {
+          type: "text",
+          text: `Your cart has ${dish!.name}. Would you like to place this order?`,
+        },
+      ]),
+    });
+    const done = await drainTurn(turn);
+
+    expect(
+      done.result.toolCalls.some(
+        (call) => call.name === "preview_order" && !call.is_error,
+      ),
+    ).toBe(true);
+    expect(done.result.pendingConfirmationId).not.toBeNull();
+    expect(done.result.assistantText).toContain("Order Preview:");
+    expect(done.result.assistantText).toContain(`₹${dish!.price}`);
+    expect(done.result.assistantText).toContain("ETA:");
+  });
+
+  it("runs preview_order in code on bare 'yes' with non-empty cart and no pending confirmation", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "bare-yes-no-pending@example.com",
+      password: "password-12345",
+      name: "Bare Yes No Pending",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    const matches = await searchRestaurants(ctx.db, user.user.id, {
+      query: "dosa",
+      veg: true,
+      limit: 1,
+    });
+    const dish = matches.restaurants[0]?.matching_dishes[0];
+    expect(dish).toBeDefined();
+    await addItem(ctx.db, user.user.id, { dishId: dish!.id, qty: 1 });
+
+    const mustNotCallModel = new MockLanguageModelV4({
+      doStream: async () => {
+        throw new Error("LLM must not be called for bare yes with unpreviewed cart");
+      },
+    });
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "yes",
+      model: mustNotCallModel,
+    });
+    const done = await drainTurn(turn);
+
+    expect(done.result.provider).toBe("fast-path");
+    expect(done.result.model).toBe("preview-before-confirm");
+    expect(done.result.pendingConfirmationId).not.toBeNull();
+    expect(
+      done.result.toolCalls.some((call) => call.name === "place_order"),
+    ).toBe(false);
+    expect(done.result.assistantText).toContain("Order Preview:");
+    expect(done.result.assistantText).toContain("Shall I place this order?");
+  });
+
+  it("executes 'only 2 <dish>' immediately without asking confirmation", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "direct-edit-only-2@example.com",
+      password: "password-12345",
+      name: "Direct Edit Only 2",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    const matches = await searchRestaurants(ctx.db, user.user.id, {
+      query: "dosa",
+      veg: true,
+      limit: 1,
+    });
+    const dish = matches.restaurants[0]?.matching_dishes[0];
+    expect(dish).toBeDefined();
+    await addItem(ctx.db, user.user.id, { dishId: dish!.id, qty: 4 });
+
+    const mustNotCallModel = new MockLanguageModelV4({
+      doStream: async () => {
+        throw new Error("LLM must not be called for direct single-line edit");
+      },
+    });
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: `only 2 ${dish!.name}`,
+      model: mustNotCallModel,
+    });
+    const done = await drainTurn(turn);
+
+    expect(done.result.provider).toBe("fast-path");
+    expect(done.result.model).toBe("direct-cart-edit");
+    expect(done.result.pendingConfirmationId).toBeNull();
+    expect(done.result.assistantText).toContain("Updated your cart:");
+    expect(done.result.assistantText).toContain(`x2 ${dish!.name}`);
+    expect(done.result.assistantText).toContain(`₹${dish!.price * 2}`);
+    expect(done.result.assistantText).not.toContain("?");
+
+    const cartAfter = await getCart(ctx.db, user.user.id);
+    expect(cartAfter.items[0]?.qty).toBe(2);
+  });
+
+  it("flags over-budget preview and offers cheaper options when total exceeds stated cap", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "over-request-cap-live@example.com",
+      password: "password-12345",
+      name: "Over Request Cap Live",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    const matches = await searchRestaurants(ctx.db, user.user.id, {
+      query: "dosa",
+      veg: true,
+      limit: 1,
+    });
+    const dish = matches.restaurants[0]?.matching_dishes[0];
+    expect(dish).toBeDefined();
+    const qty = Math.max(2, Math.ceil(400 / dish!.price));
+    await addItem(ctx.db, user.user.id, { dishId: dish!.id, qty });
+
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "Something spicy under ₹300",
+      model: createScriptedModel([
+        {
+          type: "text",
+          text: "Would you like to place this order?",
+        },
+      ]),
+    });
+    const done = await drainTurn(turn);
+
+    expect(done.result.pendingRequiresExtra).toBe(true);
+    expect(done.result.assistantText).toContain("OVER_REQUEST_CAP");
+    expect(done.result.assistantText).toContain("₹300");
+    expect(done.result.assistantText).toContain("cheaper options");
+  });
+
+  it("never leaks raw diagnostics or field names in deterministic tool-summary fallback", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "clean-fallback-no-diag@example.com",
+      password: "password-12345",
+      name: "Clean Fallback No Diag",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    const emptyReplyModel = new MockLanguageModelV4({
+      doStream: async () => ({
+        stream: simulateReadableStream({
+          chunks: [
+            {
+              type: "tool-call",
+              toolCallId: "tc_diag_1",
+              toolName: "search_restaurants",
+              input: JSON.stringify({ query: "something", maxPrice: 50 }),
+            },
+            {
+              type: "finish",
+              finishReason: { unified: "tool-calls", raw: "tool_calls" },
+              usage: {
+                inputTokens: { total: 100, noCache: 100, cacheRead: 0, cacheWrite: 0 },
+                outputTokens: { total: 10, text: 0, reasoning: 0 },
+              },
+            },
+          ],
+        }),
+      }),
+      doGenerate: async () => {
+        throw new Error("no recovery text");
+      },
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const turn = await runGenieTurn({
+        db: ctx.db,
+        userId: user.user.id,
+        message: "spicy under ₹50",
+        model: emptyReplyModel,
+      });
+      const done = await drainTurn(turn);
+
+      expect(done.result.assistantText).not.toMatch(/Diagnostics:/i);
+      expect(done.result.assistantText).not.toMatch(/removed_by_/i);
+      expect(done.result.assistantText).not.toMatch(/restaurants_in_city_open/i);
+      expect(done.result.assistantText).not.toMatch(/query_match_type/i);
+      expect(done.result.assistantText).toContain("?");
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("keeps repeated add_to_cart calls idempotent within one turn and caps unstated qty at 1", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "idempotent-add-same-turn@example.com",
+      password: "password-12345",
+      name: "Idempotent Add",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    const matches = await searchRestaurants(ctx.db, user.user.id, {
+      query: "dosa",
+      veg: true,
+      limit: 1,
+    });
+    const dish = matches.restaurants[0]?.matching_dishes[0];
+    expect(dish).toBeDefined();
+
+    const turn = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "Something spicy under ₹300",
+      model: createScriptedModel([
+        {
+          type: "tool",
+          toolName: "add_to_cart",
+          input: { dish_id: dish!.id, qty: 4 },
+        },
+        {
+          type: "tool",
+          toolName: "add_to_cart",
+          input: { dish_id: dish!.id, qty: 1 },
+        },
+        { type: "text", text: "Added your dosa." },
+      ]),
+    });
+    const done = await drainTurn(turn);
+
+    const cartAfter = await getCart(ctx.db, user.user.id);
+    expect(cartAfter.items[0]?.qty).toBe(1);
+    expect(done.result.toolCalls[1]?.output_summary).toContain(
+      "already in your cart this turn",
+    );
+  });
+
+  it("uses exact stated qty across turns ('add 3' -> 3, next turn 'add one more' -> 4)", async () => {
+    const user = await signupUser(ctx.db, {
+      email: "cross-turn-add-qty@example.com",
+      password: "password-12345",
+      name: "Cross Turn Add Qty",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    const matches = await searchRestaurants(ctx.db, user.user.id, {
+      query: "dosa",
+      veg: true,
+      limit: 1,
+    });
+    const dish = matches.restaurants[0]?.matching_dishes[0];
+    expect(dish).toBeDefined();
+
+    const t1 = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      message: "add 3",
+      model: createScriptedModel([
+        {
+          type: "tool",
+          toolName: "add_to_cart",
+          input: { dish_id: dish!.id, qty: 1 },
+        },
+        { type: "text", text: "Added 3 dosas." },
+      ]),
+    });
+    await drainTurn(t1);
+    expect((await getCart(ctx.db, user.user.id)).items[0]?.qty).toBe(3);
+
+    const t2 = await runGenieTurn({
+      db: ctx.db,
+      userId: user.user.id,
+      conversationId: t1.conversationId,
+      message: "add one more",
+      model: createScriptedModel([
+        {
+          type: "tool",
+          toolName: "add_to_cart",
+          input: { dish_id: dish!.id, qty: 1 },
+        },
+        { type: "text", text: "Added 1 more dosa." },
+      ]),
+    });
+    await drainTurn(t2);
+    expect((await getCart(ctx.db, user.user.id)).items[0]?.qty).toBe(4);
+  });
+
+  it("carries requested quantity across follow-up turns ('for two' + 'the first one' -> 2, 'something spicy' + 'yes' -> 1, 'add 3' + 'yes' -> 3)", async () => {
+    const user1 = await signupUser(ctx.db, {
+      email: "qty-carry-two@example.com",
+      password: "password-12345",
+      name: "Qty Carry Two",
+      city: "Bengaluru",
+      diet: "nonveg",
+      allergens: [],
+    });
+    const biryaniMatches = await searchRestaurants(ctx.db, user1.user.id, {
+      query: "biryani",
+      limit: 1,
+    });
+    const biryani = biryaniMatches.restaurants[0]?.matching_dishes[0];
+    expect(biryani).toBeDefined();
+
+    const t1 = await runGenieTurn({
+      db: ctx.db,
+      userId: user1.user.id,
+      message: "chicken biryani for two",
+      model: createScriptedModel([
+        { type: "text", text: `Would you like ${biryani!.name}?` },
+      ]),
+    });
+    await drainTurn(t1);
+    const t2 = await runGenieTurn({
+      db: ctx.db,
+      userId: user1.user.id,
+      conversationId: t1.conversationId,
+      message: "the first one",
+      model: createScriptedModel([
+        {
+          type: "tool",
+          toolName: "add_to_cart",
+          input: { dish_id: biryani!.id, qty: 1 },
+        },
+        { type: "text", text: "Added 2 biryanis." },
+      ]),
+    });
+    await drainTurn(t2);
+    expect((await getCart(ctx.db, user1.user.id)).items[0]?.qty).toBe(2);
+
+    const user2 = await signupUser(ctx.db, {
+      email: "qty-carry-one@example.com",
+      password: "password-12345",
+      name: "Qty Carry One",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    const dosaMatches = await searchRestaurants(ctx.db, user2.user.id, {
+      query: "dosa",
+      veg: true,
+      limit: 1,
+    });
+    const dosa = dosaMatches.restaurants[0]?.matching_dishes[0];
+    expect(dosa).toBeDefined();
+
+    const s1 = await runGenieTurn({
+      db: ctx.db,
+      userId: user2.user.id,
+      message: "something spicy",
+      model: createScriptedModel([
+        { type: "text", text: `How about ${dosa!.name}?` },
+      ]),
+    });
+    await drainTurn(s1);
+    const s2 = await runGenieTurn({
+      db: ctx.db,
+      userId: user2.user.id,
+      conversationId: s1.conversationId,
+      message: "yes",
+      model: createScriptedModel([
+        {
+          type: "tool",
+          toolName: "add_to_cart",
+          input: { dish_id: dosa!.id, qty: 4 },
+        },
+        { type: "text", text: "Added dosa." },
+      ]),
+    });
+    await drainTurn(s2);
+    expect((await getCart(ctx.db, user2.user.id)).items[0]?.qty).toBe(1);
+
+    const user3 = await signupUser(ctx.db, {
+      email: "qty-carry-three@example.com",
+      password: "password-12345",
+      name: "Qty Carry Three",
+      city: "Bengaluru",
+      diet: "veg",
+      allergens: [],
+    });
+    const p1 = await runGenieTurn({
+      db: ctx.db,
+      userId: user3.user.id,
+      message: "add 3",
+      model: createScriptedModel([
+        { type: "text", text: `Add 3 of ${dosa!.name}?` },
+      ]),
+    });
+    await drainTurn(p1);
+    const p2 = await runGenieTurn({
+      db: ctx.db,
+      userId: user3.user.id,
+      conversationId: p1.conversationId,
+      message: "yes",
+      model: createScriptedModel([
+        {
+          type: "tool",
+          toolName: "add_to_cart",
+          input: { dish_id: dosa!.id, qty: 1 },
+        },
+        { type: "text", text: "Added 3 dosas." },
+      ]),
+    });
+    await drainTurn(p2);
+    expect((await getCart(ctx.db, user3.user.id)).items[0]?.qty).toBe(3);
   });
 });

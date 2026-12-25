@@ -11,7 +11,7 @@ import {
 } from "ai";
 import { z } from "zod";
 import type { TwiggyDb } from "../../db";
-import { getCart } from "../commerce/cart";
+import { getCart, removeItem, setQty } from "../commerce/cart";
 import { allergenSchema, vegTypeSchema } from "../data/schemas";
 import { AppError } from "../domain/errors";
 import {
@@ -87,9 +87,11 @@ function hasConcreteAnchor(message: string): boolean {
 
 function hasExplicitCartIntent(message: string): boolean {
   return (
-    /\b(?:add|put|include|remove|delete|clear|empty|update|change|increase|decrease|swap|replace|preview|order|buy|purchase|checkout|cancel)\b|\bget me\b|\bi(?:'ll| will) take\b|\bmake it (?:\d+|one|two|three|four)\b/i.test(
+    /\b(?:add|put|include|remove|delete|clear|empty|update|change|increase|decrease|swap|replace|preview|order|buy|purchase|checkout|cancel)\b|\bget me\b|\bi(?:'ll| will) take\b|\bmake it (?:\d+|one|two|three|four)\b|\b(?:the|this|that|first|second|third|last|cheaper|spicier|milder|best)\s+one\b/i.test(
       message,
-    ) || hasConcreteAnchor(message)
+    ) ||
+    hasConcreteAnchor(message) ||
+    classifyAffirmative(message).isAffirmative
   );
 }
 
@@ -206,6 +208,12 @@ function claimsOrderPreview(text: string): boolean {
     /\b(?:shall|should|would|can|may)\s+i\s+(?:place|confirm)\s+(?:this\s+|your\s+|the\s+)?order\b/i.test(
       text,
     ) ||
+    /\b(?:would you like|do you want)\s+(?:me\s+)?to\s+(?:place|confirm|proceed(?:\s+with)?)\s+(?:this\s+|your\s+|the\s+)?order\b/i.test(
+      text,
+    ) ||
+    /\b(?:ready to|go ahead and)\s+(?:place|confirm)\b|\bproceed to checkout\b/i.test(
+      text,
+    ) ||
     /\b(?:kya\s+main|kya\s+aap)\b.{0,50}\b(?:order|place)\b/i.test(text) ||
     /\btotal\s*[:₹]/i.test(text)
   );
@@ -238,7 +246,9 @@ function renderOrderPreview(
     )
     .join("\n");
   const extra = preview.requires_extra_confirmation
-    ? `\nAdditional confirmation required: ${preview.reasons.join(", ")}. The total is ₹${preview.total}; do you want to continue?`
+    ? preview.reasons.includes("OVER_REQUEST_CAP") && preview.max_total !== null
+      ? `\nAdditional confirmation required: ${preview.reasons.join(", ")}. The total is ₹${preview.total}, which exceeds your stated ₹${preview.max_total} budget—would you like cheaper options instead, or do you want to continue?`
+      : `\nAdditional confirmation required: ${preview.reasons.join(", ")}. The total is ₹${preview.total}; do you want to continue?`
     : "\nShall I place this order?";
   return (
     `${hinglish ? "Order ka preview:" : "Order Preview:"}\n` +
@@ -441,6 +451,133 @@ type HistoryMessage = {
   tool_calls?: PersistedToolCall[] | null;
 };
 
+function parseSimpleCartEdit(
+  message: string,
+): { qty: number; query: string } | null {
+  const trimmed = message.trim();
+  const removeMatch = trimmed.match(
+    /^(?:remove|delete)\s+(?:the\s+)?([^?.!,]+)[.!?]*$/i,
+  );
+  if (removeMatch?.[1]) {
+    return { qty: 0, query: removeMatch[1].trim() };
+  }
+  const qtyMatch = trimmed.match(
+    /^(?:only|just|make it|change(?: it)? to|set(?: it)? to|update(?: it)? to)\s+(\d{1,2})(?:\s+(?:of\s+)?(?:the\s+)?([^?.!,]+?))?[.!?]*$/i,
+  );
+  if (qtyMatch?.[1]) {
+    return { qty: Number(qtyMatch[1]), query: (qtyMatch[2] ?? "").trim() };
+  }
+  return null;
+}
+
+function findSingleMatchingCartLine(
+  items: Awaited<ReturnType<typeof getCart>>["items"],
+  query: string,
+) {
+  if (items.length === 0) return null;
+  if (!query) {
+    return items.length === 1 ? items[0]! : null;
+  }
+  const normalizedQuery = query
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .trim();
+  const tokens = normalizedQuery.split(/\s+/).filter((t) => t.length >= 3);
+  const matches = items.filter((item) => {
+    const name = item.name.toLowerCase();
+    return (
+      name.includes(normalizedQuery) ||
+      (tokens.length > 0 && tokens.every((t) => name.includes(t)))
+    );
+  });
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+const WORD_QUANTITIES: Record<string, number> = {
+  one: 1,
+  ek: 1,
+  two: 2,
+  do: 2,
+  pair: 2,
+  double: 2,
+  couple: 2,
+  three: 3,
+  teen: 3,
+  four: 4,
+  char: 4,
+  five: 5,
+  paanch: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+};
+
+function extractRequestedQuantity(message: string): number | null {
+  const cleaned = message
+    // Remove currency amounts and price/ETA/constraint expressions first.
+    .replace(/(?:₹|rs\.?\s*|inr\s*)\d+(?:,\d+)*/gi, " ")
+    .replace(
+      /\b(?:under|below|within|less than|over|above|at most|max|budget(?:\s+of)?)\s*\d+(?:,\d+)*/gi,
+      " ",
+    )
+    .replace(
+      /\b\d+\s*(?:min|mins|minutes?|hrs?|hours?|km|g|kg|ml|rs|rupees?|inr)\b/gi,
+      " ",
+    )
+    .replace(/\bR\d{3}\b/gi, " ")
+    // Ignore selection/ordinal phrases like "the first one", "that one", "cheaper one".
+    .replace(
+      /\b(?:the|this|that|first|second|third|fourth|fifth|last|next|another|other|which|any|each|cheaper|spicier|milder|best)\s+one\b/gi,
+      " ",
+    );
+
+  const numericMatch = cleaned.match(/\b(\d{1,2})\b/);
+  if (numericMatch?.[1]) {
+    const value = Number(numericMatch[1]);
+    if (Number.isInteger(value) && value >= 1) return value;
+  }
+
+  const wordMatch = cleaned.match(
+    /\b(one|ek|two|do|pair|double|couple|three|teen|four|char|five|paanch|six|seven|eight|nine|ten)\b/i,
+  );
+  if (wordMatch?.[1]) {
+    return WORD_QUANTITIES[wordMatch[1].toLowerCase()] ?? null;
+  }
+
+  return null;
+}
+
+function resolveRequestedQuantityFromHistory(
+  currentMessage: string,
+  priorMessages: HistoryMessage[] = [],
+  maxUserTurns = 4,
+): number | null {
+  const direct = extractRequestedQuantity(currentMessage);
+  if (direct !== null) return direct;
+
+  let seenUserTurns = 1;
+  for (let i = priorMessages.length - 1; i >= 0 && seenUserTurns < maxUserTurns; i--) {
+    const row = priorMessages[i];
+    if (!row) continue;
+    if (row.role === "assistant" && Array.isArray(row.tool_calls)) {
+      const cartReset = row.tool_calls.some(
+        (tc) =>
+          (tc.name === "clear_cart" || tc.name === "place_order") &&
+          !tc.is_error,
+      );
+      if (cartReset) break;
+    }
+    if (row.role === "user") {
+      seenUserTurns += 1;
+      const qty = extractRequestedQuantity(row.content);
+      if (qty !== null) return qty;
+    }
+  }
+  return null;
+}
+
 function isQuantityReference(message: string): boolean {
   return /\bmake it (?:\d+|one|two|three|four)\b/i.test(message);
 }
@@ -641,6 +778,18 @@ function summarizeEmptySearchForGenie(
   return `Found 0 restaurant(s) in ${city} (query_match_type=${matchType}). Diagnostics: ${formattedDiagnostics}. Available cuisines: ${cuisines.join(", ") || "none"}.${alternativeSummary}`;
 }
 
+function stripInternalDiagnostics(text: string): string {
+  return text
+    .replace(/\bDiagnostics:\s*[^.\n]+\.?\s*/gi, "")
+    .replace(/\s*\(query_match_type=[^)]+\)/gi, "")
+    .replace(/\s*\(hidden_for_safety:[^)]+\)/gi, "")
+    .replace(/\b(?:removed_by_[a-z]+|restaurants_in_city_open|restaurants_matching_query|dishes_matching_query|query_match_mode|closest_restaurant_names|available_cuisines_in_city)=\S*/gi, "")
+    .replace(/\bR\d{3}\s+/g, "")
+    .replace(/\[D\d{4}\]\s*/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
 function buildDeterministicFallbackReply(
   toolCalls: PersistedToolCall[],
 ): string {
@@ -648,7 +797,7 @@ function buildDeterministicFallbackReply(
     .reverse()
     .find((tc) => tc.name === "preview_order" && !tc.is_error);
   if (lastPreview) {
-    return `${lastPreview.output_summary} Shall I place this order?`;
+    return `${stripInternalDiagnostics(lastPreview.output_summary)} Shall I place this order?`;
   }
 
   const lastSearch = [...toolCalls]
@@ -659,54 +808,43 @@ function buildDeterministicFallbackReply(
         !tc.is_error,
     );
   if (lastSearch) {
-      const searchResult = lastSearch.output_summary.match(
-        /^Found (\d+) restaurant\(s\) in ([^.]+?)\.\s*(.*)$/s,
-      );
-      if (searchResult) {
-        const countText = searchResult[1] ?? "0";
-        const city = (searchResult[2] ?? "your city").replace(
-          /\s+\(query_match_type=[^)]+\)$/,
-          "",
-        );
-        const rawRows = searchResult[3] ?? "";
-        const count = Number(countText);
-        if (count === 0) {
-          const alternatives = rawRows.match(
-            /Verified safe alternatives:\s*([^.]+)/i,
-          )?.[1];
-          const cuisines = rawRows.match(/Available cuisines:\s*([^.]+)/i)?.[1];
-          const diagnosticText = rawRows.match(/Diagnostics:\s*([^.]+)/i)?.[1];
-          const actualRemovals = diagnosticText
-            ?.split(", ")
-            .filter((entry) => {
-              const match = entry.match(
-                /^(removed_by_(?:allergen|diet|price|eta|spice|rating|closed))=(\d+)$/,
-              );
-              return match?.[2] !== undefined && Number(match[2]) > 0;
-            })
-            .join(", ");
-          const explanation = actualRemovals
-            ? ` Filters removed matching candidates: ${actualRemovals}.`
-            : "";
-          if (alternatives) {
-            return `I couldn't find an exact match in ${city}.${explanation} Verified safe options: ${alternatives}. Would you like one of these?`;
-          }
-          const available = cuisines && cuisines !== "none"
-            ? ` Available cuisines are ${cuisines.trim()}.`
-            : "";
-          return `I couldn't find a safe match in ${city}.${explanation}${available} Would you like to try a different filter?`;
-        }
-        const listing = rawRows.replace(/^Diagnostics:.*?\.\s*/s, "");
-        const rows = listing
-          .split(" | ")
-          .map((row) => row.replace(/^R\d+\s/, "").replace(/\[D\d+\]\s/g, ""))
-          .join("; ");
-        return `I found ${count === 1 ? "one option" : `${count} options`} in ${city}: ${rows}. Would you like me to add ${count === 1 ? "it" : "one"} to your cart?`;
-    }
-      return lastSearch.output_summary.replace(
-        /\s*\(hidden_for_safety: [^)]+\)/g,
+    const searchResult = lastSearch.output_summary.match(
+      /^Found (\d+) restaurant\(s\) in ([^.]+?)\.\s*(.*)$/s,
+    );
+    if (searchResult) {
+      const count = Number(searchResult[1] ?? "0");
+      const city = (searchResult[2] ?? "your city").replace(
+        /\s+\(query_match_type=[^)]+\)$/,
         "",
       );
+      const rawRows = searchResult[3] ?? "";
+      if (count === 0) {
+        const alternatives = rawRows.match(
+          /Verified safe alternatives:\s*([^.]+)/i,
+        )?.[1];
+        const cuisines = rawRows.match(/Available cuisines:\s*([^.]+)/i)?.[1];
+        if (alternatives) {
+          return `I couldn't find an exact match in ${city}. Here are a few safe options: ${alternatives.trim()}. Would you like one of these?`;
+        }
+        if (cuisines && cuisines.trim().toLowerCase() !== "none") {
+          return `I couldn't find an exact match in ${city}. Available cuisines include ${cuisines.trim()}. Would you like to try one of those?`;
+        }
+        return `I couldn't find a matching option in ${city}. Would you like to try a different cuisine or budget?`;
+      }
+      const cleaned = stripInternalDiagnostics(rawRows)
+        .replace(/^Showing \d+\.\s*/i, "")
+        .split(" | ")
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .slice(0, 3)
+        .join("; ");
+      if (cleaned) {
+        return `I found a few options in ${city}: ${cleaned}. Would you like me to add one to your cart?`;
+      }
+      return `I found ${count === 1 ? "one option" : `${count} options`} in ${city}. Would you like me to add one to your cart?`;
+    }
+    const cleaned = stripInternalDiagnostics(lastSearch.output_summary);
+    return cleaned || "I couldn't find a matching option right now. Would you like to try another search?";
   }
 
   const lastCart = [...toolCalls]
@@ -720,15 +858,15 @@ function buildDeterministicFallbackReply(
         !tc.is_error,
     );
   if (lastCart) {
-    return lastCart.output_summary;
+    return stripInternalDiagnostics(lastCart.output_summary);
   }
 
   const lastTool = toolCalls[toolCalls.length - 1];
   if (lastTool?.is_error) {
-    return `I couldn't complete that request: ${lastTool.output_summary}`;
+    return `I couldn't complete that request: ${stripInternalDiagnostics(lastTool.output_summary)}`;
   }
   if (lastTool) {
-    return lastTool.output_summary;
+    return stripInternalDiagnostics(lastTool.output_summary) || BUSY_MESSAGE;
   }
 
   return BUSY_MESSAGE;
@@ -752,6 +890,7 @@ export function buildGenieTools(params: {
   conversationId: string;
   gateState: ConversationGateState;
   currentUserMessage: string;
+  priorMessages?: HistoryMessage[];
   currentTurnStartedAt: Date;
   previousAssistantMessage: string | null;
   recordedToolCalls: PersistedToolCall[];
@@ -769,6 +908,7 @@ export function buildGenieTools(params: {
     conversationId,
     gateState,
     currentUserMessage,
+    priorMessages = [],
     currentTurnStartedAt,
     previousAssistantMessage,
     recordedToolCalls,
@@ -779,6 +919,11 @@ export function buildGenieTools(params: {
   } = params;
 
   let previewedInThisTurn = false;
+  const addedDishIdsThisTurn = new Set<string>();
+  const requestedQty = resolveRequestedQuantityFromHistory(
+    currentUserMessage,
+    priorMessages,
+  );
   const namedRestaurant = extractNamedRestaurant(currentUserMessage);
   let namedRestaurantMatch:
     | "restaurant_name_exact"
@@ -860,6 +1005,47 @@ export function buildGenieTools(params: {
               `The requested restaurant "${namedRestaurant}" was not found as an exact match. Do not change the cart.${closest} Ask the user which restaurant they want.`,
             ),
           );
+        } else if (typedDef.name === "add_to_cart") {
+          const parsedAdd = typedDef.inputSchema.safeParse(rawInput ?? {});
+          if (!parsedAdd.success) {
+            envelope = mapToolError(parsedAdd.error);
+          } else {
+            const args = parsedAdd.data as { dish_id: string; qty: number };
+            if (addedDishIdsThisTurn.has(args.dish_id)) {
+              const currentCart = await getCart(db, userId);
+              const existingLine = currentCart.items.find(
+                (item) => item.dish_id === args.dish_id,
+              );
+              const lineSummary = existingLine
+                ? `x${existingLine.qty} ${existingLine.name} (₹${existingLine.line_total})`
+                : args.dish_id;
+              const duplicateEnvelope: Awaited<ReturnType<typeof runTwiggyTool>> = {
+                content: [
+                  {
+                    type: "text",
+                    text: `${lineSummary} is already in your cart this turn. Cart subtotal: ₹${currentCart.subtotal}.`,
+                  },
+                ],
+                structuredContent: currentCart as unknown as Record<string, unknown>,
+              };
+              envelope = duplicateEnvelope;
+            } else {
+              const effectiveQty =
+                requestedQty === null ? Math.min(args.qty, 1) : requestedQty;
+              envelope = await runTwiggyTool(typedDef, db, userId, {
+                ...args,
+                qty: effectiveQty,
+              });
+              if (!envelope.isError) {
+                addedDishIdsThisTurn.add(args.dish_id);
+                gateState.pendingConfirmationId = null;
+                gateState.pendingRequiresExtra = false;
+                gateState.pendingExtraPrompted = false;
+                gateState.pendingSetAt = null;
+                await clearPendingConfirmation(db, userId, conversationId);
+              }
+            }
+          }
         } else if (typedDef.name === "place_order") {
           const parsedInput = typedDef.inputSchema.safeParse(rawInput ?? {});
           if (!parsedInput.success) {
@@ -1261,6 +1447,236 @@ export async function runGenieTurn(
     };
   }
 
+  // Deterministic direct cart edit: execute explicit "only N X" / "make it N" / "remove X"
+  // immediately when exactly one cart line matches (no confirmation question).
+  const simpleEdit = parseSimpleCartEdit(message);
+  if (enableFastPath && simpleEdit && cartAtTurnStart.items.length > 0) {
+    const matchedLine = findSingleMatchingCartLine(
+      cartAtTurnStart.items,
+      simpleEdit.query,
+    );
+    if (matchedLine) {
+      let resolveCompletion!: (
+        value: Awaited<GenieTurnResult["completion"]>,
+      ) => void;
+      let rejectCompletion!: (reason: unknown) => void;
+      const completion = new Promise<Awaited<GenieTurnResult["completion"]>>(
+        (resolve, reject) => {
+          resolveCompletion = resolve;
+          rejectCompletion = reject;
+        },
+      );
+      void completion.catch(() => {});
+
+      const stream = createUIMessageStream({
+        execute: async ({ writer }) => {
+          const startedAt = Date.now();
+          let assistantText = "";
+          let toolRecord: PersistedToolCall;
+
+          try {
+            const updatedCart =
+              simpleEdit.qty === 0
+                ? await removeItem(db, userId, { dishId: matchedLine.dish_id })
+                : await setQty(db, userId, {
+                    dishId: matchedLine.dish_id,
+                    qty: simpleEdit.qty,
+                  });
+            await clearPendingConfirmation(db, userId, conversation.id);
+            gateState.pendingConfirmationId = null;
+            gateState.pendingRequiresExtra = false;
+            gateState.pendingExtraPrompted = false;
+            gateState.pendingSetAt = null;
+
+            assistantText =
+              updatedCart.items.length === 0
+                ? `Removed ${matchedLine.name}. Your cart is now empty (total ₹0).`
+                : `Updated your cart: ${updatedCart.items.map((item) => `x${item.qty} ${item.name} — ₹${item.line_total}`).join("; ")}. New subtotal: ₹${updatedCart.subtotal} (ETA ${updatedCart.eta_minutes} min).`;
+
+            toolRecord = {
+              name: "update_cart_item",
+              input: { dish_id: matchedLine.dish_id, quantity: simpleEdit.qty },
+              output_summary: assistantText,
+              duration_ms: Math.max(0, Date.now() - startedAt),
+              is_error: false,
+            };
+          } catch (err) {
+            const mapped = mapToolError(err);
+            const errText = mapped.content[0]?.text ?? "Unable to update cart.";
+            assistantText = `Could not update cart: ${errText}`;
+            toolRecord = {
+              name: "update_cart_item",
+              input: { dish_id: matchedLine.dish_id, quantity: simpleEdit.qty },
+              output_summary: errText,
+              duration_ms: Math.max(0, Date.now() - startedAt),
+              is_error: true,
+            };
+          }
+
+          const textId = `txt_edit_${Date.now()}`;
+          writer.write({ type: "data-tool-call", data: toolRecord });
+          writer.write({
+            type: "data-provider",
+            data: {
+              provider: "fast-path",
+              model: "direct-cart-edit",
+              fallbackUsed: false,
+            },
+          });
+          writer.write({ type: "text-start", id: textId });
+          writer.write({ type: "text-delta", id: textId, delta: assistantText });
+          writer.write({ type: "text-end", id: textId });
+
+          await saveChatMessage(db, {
+            conversationId: conversation.id,
+            userId,
+            role: "assistant",
+            content: assistantText,
+            toolCalls: [toolRecord],
+            provider: "fast-path",
+            model: "direct-cart-edit",
+          });
+
+          resolveCompletion({
+            assistantText,
+            toolCalls: [toolRecord],
+            pendingConfirmationId: gateState.pendingConfirmationId,
+            pendingRequiresExtra: gateState.pendingRequiresExtra,
+            usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+            provider: "fast-path",
+            model: "direct-cart-edit",
+            fallbackUsed: false,
+          });
+        },
+        onError: (err) => {
+          rejectCompletion(err);
+          return err instanceof AppError ? err.message : "An error occurred.";
+        },
+      });
+
+      return {
+        conversationId: conversation.id,
+        stream,
+        usedFastPath: true,
+        completion,
+      };
+    }
+  }
+
+  // Deterministic preview-before-confirm: when user affirms with no pending confirmation
+  // and a non-empty cart, run preview_order in code instead of letting the model search.
+  if (
+    enableFastPath &&
+    !hasPriorPending &&
+    affirmative.isAffirmative &&
+    cartAtTurnStart.items.length > 0
+  ) {
+    let resolveCompletion!: (
+      value: Awaited<GenieTurnResult["completion"]>,
+    ) => void;
+    let rejectCompletion!: (reason: unknown) => void;
+    const completion = new Promise<Awaited<GenieTurnResult["completion"]>>(
+      (resolve, reject) => {
+        resolveCompletion = resolve;
+        rejectCompletion = reject;
+      },
+    );
+    void completion.catch(() => {});
+
+    const stream = createUIMessageStream({
+      execute: async ({ writer }) => {
+        const startedAt = Date.now();
+        let assistantText = "";
+        let toolRecord: PersistedToolCall;
+
+        try {
+          const preview = await previewOrder(db, userId, { now: turnNow });
+          gateState.pendingConfirmationId = preview.confirmation_id;
+          gateState.pendingRequiresExtra = preview.requires_extra_confirmation;
+          gateState.pendingExtraPrompted = false;
+          gateState.pendingSetAt = turnNow;
+          await setPendingConfirmation(
+            db,
+            userId,
+            conversation.id,
+            preview.confirmation_id,
+            preview.requires_extra_confirmation,
+            turnNow,
+          );
+          assistantText = renderOrderPreview(preview, message);
+          if (preview.requires_extra_confirmation && isExtraConfirmationQuestion(assistantText)) {
+            gateState.pendingExtraPrompted = true;
+            await setPendingExtraPrompted(db, userId, conversation.id, true);
+          }
+          toolRecord = {
+            name: "preview_order",
+            input: {},
+            output_summary: summarizePreview(preview),
+            duration_ms: Math.max(0, Date.now() - startedAt),
+            is_error: false,
+          };
+        } catch (err) {
+          const mapped = mapToolError(err);
+          const errText = mapped.content[0]?.text ?? "Unable to preview order.";
+          assistantText = `Could not preview order: ${errText}`;
+          toolRecord = {
+            name: "preview_order",
+            input: {},
+            output_summary: errText,
+            duration_ms: Math.max(0, Date.now() - startedAt),
+            is_error: true,
+          };
+        }
+
+        const textId = `txt_preview_${Date.now()}`;
+        writer.write({ type: "data-tool-call", data: toolRecord });
+        writer.write({
+          type: "data-provider",
+          data: {
+            provider: "fast-path",
+            model: "preview-before-confirm",
+            fallbackUsed: false,
+          },
+        });
+        writer.write({ type: "text-start", id: textId });
+        writer.write({ type: "text-delta", id: textId, delta: assistantText });
+        writer.write({ type: "text-end", id: textId });
+
+        await saveChatMessage(db, {
+          conversationId: conversation.id,
+          userId,
+          role: "assistant",
+          content: assistantText,
+          toolCalls: [toolRecord],
+          provider: "fast-path",
+          model: "preview-before-confirm",
+        });
+
+        resolveCompletion({
+          assistantText,
+          toolCalls: [toolRecord],
+          pendingConfirmationId: gateState.pendingConfirmationId,
+          pendingRequiresExtra: gateState.pendingRequiresExtra,
+          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+          provider: "fast-path",
+          model: "preview-before-confirm",
+          fallbackUsed: false,
+        });
+      },
+      onError: (err) => {
+        rejectCompletion(err);
+        return err instanceof AppError ? err.message : "An error occurred.";
+      },
+    });
+
+    return {
+      conversationId: conversation.id,
+      stream,
+      usedFastPath: true,
+      completion,
+    };
+  }
+
   let primaryModel: LanguageModel;
   let primaryProvider = options.providerName ?? "custom";
   let primaryModelId = options.modelId ?? "custom";
@@ -1336,6 +1752,7 @@ export async function runGenieTurn(
           conversationId: conversation.id,
           gateState,
           currentUserMessage: message,
+          priorMessages: priorHistory.messages,
           currentTurnStartedAt: turnNow,
           previousAssistantMessage,
           recordedToolCalls,
