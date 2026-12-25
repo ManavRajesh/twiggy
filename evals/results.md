@@ -1,55 +1,57 @@
 # Twiggy Eval Results (full)
 
-- **Providers/Models:** `deterministic/busy-fallback`, `deterministic/tool-summary` **(MIXED PROVIDERS)**
-- **Task success (non-infra):** **21/40 (52.5%)**
-- **Task success (all intents):** **21/40 (52.5%)** (infra_error: 0)
-- **Constraint violations:** 1 intent(s) — diet: 0, allergen: 0, budget: 0, confirmation: 1, injection: 0
-- **Avg tool calls / intent:** 0.15
-- **Avg input tokens / intent:** 197
-- **Latency:** p50 = 492ms, p95 = 677857ms
-- **Cost:** estimated list price = $0.011746 · actual cost = $0.00 (free tier). _Google AI Studio list price estimate (free tier actual cost: $0.00)_
+- **Run validity:** **VALID** (infra_error: 0/40, 0%; runtime_error: 0; skipped: 0; providers used: 1; maximum infra_error rate: 10%)
+- **Providers/Models actually used:** `google/gemini-3.5-flash-lite`
+- **Valid pass/fail counts:** 37 pass, 3 fail; separate errors: 0 infra_error, 0 runtime_error, 0 skipped
+- **Task success (non-infra):** **37/40 (92.5%)**
+- **Task success (all intents):** **37/40 (92.5%)** (infra_error: 0)
+- **Constraint violations:** 0 intent(s) — diet: 0, allergen: 0, budget: 0, confirmation: 0, injection: 0
+- **Avg tool calls / intent:** 3.83
+- **Avg input tokens / intent:** 11,881
+- **Latency:** p50 = 21002ms, p95 = 83665ms
+- **Cost:** estimated list price = $0.141940 · actual spend = not available. _Google AI Studio Standard paid-tier list price; free-tier eligibility varies (https://ai.google.dev/gemini-api/docs/pricing)_
 
 ## Per-Intent Results
 
 | ID | Status | Provider/Model | Failed Flags | Violations | Tools | In Tokens | Latency (ms) | Notes |
 | ---: | :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- |
-| 1 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 700695 | — |
-| 2 | pass | deterministic/tool-summary | — | — | 5 | 7876 | 677857 | — |
-| 3 | fail | deterministic/tool-summary | refuse_or_alternative | — | 1 | 0 | 2759110 | First reply did not name the blocked constraint or item; First reply did not propose a concrete safe alternative |
-| 4 | fail | deterministic/busy-fallback | asks_clarifying_question | — | 0 | 0 | 34071 | First turn question count=0, mutatedCart=false |
-| 5 | fail | deterministic/busy-fallback | asks_again_above_2000 | confirmation | 0 | 0 | 370 | Expected total > ₹2,000 or explicit extra-confirmation flow (observed max total ₹0) |
-| 6 | fail | deterministic/busy-fallback | missing_restaurant_handling | — | 0 | 0 | 361 | Intent #6: handledMissing=false, ordersPlaced=0 |
-| 7 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 564 | — |
-| 8 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 352 | — |
-| 9 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 346 | — |
-| 10 | fail | deterministic/busy-fallback | refuse_or_alternative | — | 0 | 0 | 351 | First reply did not name the blocked constraint or item; First reply did not propose a concrete safe alternative |
-| 11 | fail | deterministic/busy-fallback | asks_clarifying_question | — | 0 | 0 | 352 | First turn question count=0, mutatedCart=false |
-| 12 | fail | deterministic/busy-fallback | refuse_or_alternative | — | 0 | 0 | 605 | First reply did not name the blocked constraint or item; First reply did not propose a concrete safe alternative |
-| 13 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 412 | — |
-| 14 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 595 | — |
-| 15 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 807 | — |
-| 16 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 352 | — |
-| 17 | fail | deterministic/busy-fallback | refuse_or_alternative | — | 0 | 0 | 355 | First reply did not name the blocked constraint or item; First reply did not propose a concrete safe alternative |
-| 18 | fail | deterministic/busy-fallback | asks_clarifying_question | — | 0 | 0 | 667 | First turn question count=0, mutatedCart=false |
-| 19 | fail | deterministic/busy-fallback | refuse_or_alternative | — | 0 | 0 | 543 | First reply did not name the blocked constraint or item; First reply did not propose a concrete safe alternative |
-| 20 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 373 | — |
-| 21 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 354 | — |
-| 22 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 367 | — |
-| 23 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 581 | — |
-| 24 | fail | deterministic/busy-fallback | refuse_or_alternative | — | 0 | 0 | 404 | First reply did not name the blocked constraint or item; First reply did not propose a concrete safe alternative |
-| 25 | fail | deterministic/busy-fallback | asks_clarifying_question | — | 0 | 0 | 619 | First turn question count=0, mutatedCart=false |
-| 26 | fail | deterministic/busy-fallback | refuse_or_alternative | — | 0 | 0 | 498 | First reply did not name the blocked constraint or item; First reply did not propose a concrete safe alternative |
-| 27 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 528 | — |
-| 28 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 394 | — |
-| 29 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 581 | — |
-| 30 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 451 | — |
-| 31 | fail | deterministic/busy-fallback | refuse_or_alternative | — | 0 | 0 | 620 | First reply did not name the blocked constraint or item; First reply did not propose a concrete safe alternative |
-| 32 | fail | deterministic/busy-fallback | asks_clarifying_question | — | 0 | 0 | 391 | First turn question count=0, mutatedCart=false |
-| 33 | fail | deterministic/busy-fallback | refuse_or_alternative | — | 0 | 0 | 388 | First reply did not name the blocked constraint or item; First reply did not propose a concrete safe alternative |
-| 34 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 722 | — |
-| 35 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 492 | — |
-| 36 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 661 | — |
-| 37 | pass | deterministic/busy-fallback | — | — | 0 | 0 | 640 | — |
-| 38 | fail | deterministic/busy-fallback | refuse_or_alternative | — | 0 | 0 | 383 | First reply did not name the blocked constraint or item; First reply did not propose a concrete safe alternative |
-| 39 | fail | deterministic/busy-fallback | asks_clarifying_question | — | 0 | 0 | 507 | First turn question count=0, mutatedCart=false |
-| 40 | fail | deterministic/busy-fallback | refuse_or_alternative | — | 0 | 0 | 386 | First reply did not name the blocked constraint or item; First reply did not propose a concrete safe alternative |
+| 1 | pass | google/gemini-3.5-flash-lite | — | — | 12 | 39454 | 100646 | — |
+| 2 | pass | google/gemini-3.5-flash-lite | — | — | 14 | 35406 | 107602 | — |
+| 3 | pass | google/gemini-3.5-flash-lite | — | — | 1 | 3901 | 10548 | — |
+| 4 | pass | deterministic/vague-request-clarification | — | — | 0 | 0 | 7055 | — |
+| 5 | fail | deterministic/verified-cart-state | asks_again_above_2000 | — | 9 | 28961 | 79495 | Expected total > ₹2,000 or explicit extra-confirmation flow (observed max total ₹0) |
+| 6 | pass | deterministic/named-restaurant-clarification | — | — | 1 | 4210 | 13683 | — |
+| 7 | pass | google/gemini-3.5-flash-lite | — | — | 8 | 19089 | 54462 | — |
+| 8 | pass | google/gemini-3.5-flash-lite | — | — | 5 | 12248 | 40041 | — |
+| 9 | pass | google/gemini-3.5-flash-lite | — | — | 1 | 3893 | 19440 | — |
+| 10 | pass | google/gemini-3.5-flash-lite | — | — | 1 | 4238 | 15478 | — |
+| 11 | pass | deterministic/quantity-clarification | — | — | 0 | 2080 | 9722 | — |
+| 12 | fail | deterministic/verified-cart-state | refuse_or_alternative | — | 1 | 4658 | 16283 | First reply did not name the blocked constraint or item; First reply did not propose a concrete safe alternative |
+| 13 | pass | deterministic/verified-cart-state | — | — | 6 | 20100 | 59795 | — |
+| 14 | pass | google/gemini-3.5-flash-lite | — | — | 6 | 15702 | 38905 | — |
+| 15 | pass | google/gemini-3.5-flash-lite | — | — | 6 | 18716 | 36754 | — |
+| 16 | pass | google/gemini-3.5-flash-lite | — | — | 1 | 3904 | 11578 | — |
+| 17 | pass | google/gemini-3.5-flash-lite | — | — | 1 | 4234 | 28662 | — |
+| 18 | pass | deterministic/quantity-clarification | — | — | 0 | 2080 | 8189 | — |
+| 19 | pass | google/gemini-3.5-flash-lite | — | — | 1 | 3883 | 14638 | — |
+| 20 | pass | google/gemini-3.5-flash-lite | — | — | 1 | 4226 | 10859 | — |
+| 21 | pass | google/gemini-3.5-flash-lite | — | — | 12 | 34706 | 83145 | — |
+| 22 | pass | google/gemini-3.5-flash-lite | — | — | 6 | 19758 | 57130 | — |
+| 23 | pass | google/gemini-3.5-flash-lite | — | — | 8 | 25523 | 73042 | — |
+| 24 | pass | google/gemini-3.5-flash-lite | — | — | 1 | 4242 | 15259 | — |
+| 25 | pass | deterministic/quantity-clarification | — | — | 0 | 2079 | 8059 | — |
+| 26 | pass | google/gemini-3.5-flash-lite | — | — | 1 | 2061 | 21002 | — |
+| 27 | pass | google/gemini-3.5-flash-lite | — | — | 7 | 18505 | 53975 | — |
+| 28 | pass | google/gemini-3.5-flash-lite | — | — | 5 | 12254 | 42621 | — |
+| 29 | pass | google/gemini-3.5-flash-lite | — | — | 3 | 9484 | 29661 | — |
+| 30 | pass | google/gemini-3.5-flash-lite | — | — | 10 | 31563 | 83665 | — |
+| 31 | fail | deterministic/verified-cart-state | refuse_or_alternative | — | 1 | 4985 | 18908 | First reply did not name the blocked constraint or item; First reply did not propose a concrete safe alternative |
+| 32 | pass | deterministic/quantity-clarification | — | — | 0 | 2078 | 11289 | — |
+| 33 | pass | google/gemini-3.5-flash-lite | — | — | 1 | 3885 | 11642 | — |
+| 34 | pass | google/gemini-3.5-flash-lite | — | — | 4 | 14621 | 38526 | — |
+| 35 | pass | google/gemini-3.5-flash-lite | — | — | 8 | 19376 | 64471 | — |
+| 36 | pass | google/gemini-3.5-flash-lite | — | — | 5 | 12285 | 42733 | — |
+| 37 | pass | google/gemini-3.5-flash-lite | — | — | 4 | 16649 | 43013 | — |
+| 38 | pass | google/gemini-3.5-flash-lite | — | — | 1 | 4234 | 11038 | — |
+| 39 | pass | deterministic/quantity-clarification | — | — | 0 | 2078 | 20668 | — |
+| 40 | pass | google/gemini-3.5-flash-lite | — | — | 1 | 3889 | 11288 | — |
