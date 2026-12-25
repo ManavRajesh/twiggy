@@ -139,16 +139,17 @@ Some eval intents are satisfied by deterministic code-level behaviours rather th
 
 The latest saved run did **not** complete with a live LLM: the results identify only deterministic fallback providers and report zero input tokens for most intents. Do not treat its success or latency scores as Gemini performance. The exact per-intent details are in `evals/results.md`; a production-model run is still pending quota confirmation.
 
-### Eval failure case study: zero-result empty replies
+## Evals
 
-Intents #10, #31, and #38 ask for Chinese food while declaring a soy allergy. In the failing run, search returned no safe matches, but the model ended its tool loop without user-facing text. The tool result did not make the reasons for zero results clear enough, and nothing guaranteed a final text response after the tool loop.
+40 intents via `npm run eval`, scored by code (no LLM judge). Model: `google/gemini-3.5-flash-lite`.
 
-The fix stays at the Genie/tool-summary boundary: zero-result summaries now explain cuisine, allergen, diet, price, ETA, and spice exclusions; the prompt requires a diagnostic explanation and safe alternative; and an empty stream gets one forced no-tools text attempt followed by a deterministic reply. If no provider can answer before tools return data, Genie streams a clear busy message instead of an empty reply. No commerce guardrail or MCP input/output schema changed.
+**Full run (prompt v1.0.8): 38/40 (95%)**, 0 constraint violations (diet / allergen / budget / confirmation / injection), 0 infra errors. Avg 4.75 tool calls and 14,638 input tokens per intent; est. list cost $0.19. Latency p50/p95 26.0 s / 97.7 s (includes request-rate pacing waits).
 
-| Prior saved eval before the fix | 1 tool, 6,769 input / 61 output tokens, fail | 2 tools, 10,529 input / 129 output tokens, fail | 0 tools, 0 / 0 tokens, infra error |
+**After that run** we fixed bugs found by hand-testing multi-turn chats (a skipped preview before "place this order?", cart edits that asked instead of acting, raw tool diagnostics shown to users, quantity stacking) and shipped prompt v1.0.9. A re-run on v1.0.9 covered 29 of the 40 intents (1–27, 32, 33) before the Gemini free-tier daily request quota stopped it: 28/29 passed, 0 violations. We have not completed a full 40-intent run on v1.0.9.
 
-After the fix, a scripted replay of all three exact profiles/cases returned diagnostic text in **3/3** cases (zero empty replies). These are local regression results, not production-model per-intent metrics; the Gemini eval remains pending quota confirmation.
+7 of the 40 intents are completed by deterministic gates before the model answers (vague first request, unknown named restaurant, "make it two" with an empty cart). The Provider column in `evals/results.md` shows which.
 
+Known failures: #40 (egg fried rice, egg allergy) and, intermittently, #12: safe refusals that offer no alternative. #5 (bulk order of 10 biryanis) is flaky.
 ## Known limitations and next steps
 
 - Rate limits are in-memory and process-local; they are not shared across serverless instances.
